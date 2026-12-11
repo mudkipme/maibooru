@@ -1,6 +1,10 @@
 package gui
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/mudkipme/maibooru/internal/settings"
+)
 
 // What the app's menus, the system and other instances ask of the window.
 // Call these on the main thread, as the window's Update runs them.
@@ -10,7 +14,7 @@ func (a *App) Upload(paths ...string) {
 	if len(paths) == 0 {
 		return
 	}
-	if a.sess == nil || !a.sess.ready || a.lock.locked {
+	if !a.ready() {
 		// Opened with the app as it starts or while it's locked: they wait
 		// for the server and the PIN.
 		a.waiting = append(a.waiting, paths...)
@@ -23,7 +27,7 @@ func (a *App) Upload(paths ...string) {
 // OpenURL takes a link the system opened the app with: a maibooru:// link
 // to a page of the app, or a web link to upload.
 func (a *App) OpenURL(raw string) {
-	if a.sess == nil || !a.sess.ready || a.lock.locked {
+	if !a.ready() {
 		a.waiting = append(a.waiting, raw)
 		return
 	}
@@ -39,32 +43,35 @@ func (a *App) OpenURL(raw string) {
 
 // ChooseUploads asks for files to upload.
 func (a *App) ChooseUploads() {
-	if a.sess != nil && a.sess.ready && !a.lock.locked {
+	if a.ready() {
 		a.chooseUploads()
 	}
 }
 
 // Reload loads the page shown again.
 func (a *App) Reload() {
-	if a.sess != nil && a.sess.ready && !a.lock.locked {
+	if a.ready() {
 		a.refresh()
 	}
 }
 
 // Go shows a page of the app, as "/tags" or "/settings".
 func (a *App) Go(path string) {
-	if a.sess != nil && a.sess.ready && !a.lock.locked {
+	if a.ready() {
 		a.router.Push(path)
 	}
 }
 
 // ToggleInspector shows or hides the inspector beside the library.
 func (a *App) ToggleInspector() {
-	a.s.HideInspector = !a.s.HideInspector
-	a.save()
+	a.setting(func(st *settings.Settings) { st.HideInspector = !st.HideInspector })
 }
 
 // Close saves what the app keeps.
 func (a *App) Close() {
+	if a.saveCancel != nil {
+		a.saveCancel()
+		a.saveCancel = nil
+	}
 	a.save()
 }

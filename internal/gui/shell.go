@@ -2,10 +2,12 @@ package gui
 
 import (
 	"cmp"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
@@ -30,85 +32,75 @@ func poolQuery(id int64) string { return "pool:" + strconv.FormatInt(id, 10) }
 
 var dropFormats = transfer.DropOptions{Formats: []transfer.Format{transfer.FileList, transfer.URIList, transfer.PNG, transfer.Text}}
 
-func (a *App) mainView(c *ui.Context) {
-	t := c.Theme()
-	a.globalShortcuts(c)
-	if strings.HasPrefix(a.router.Path(), "/post/") {
-		// The viewer takes the whole window.
-		a.router.View(c, func(r *ui.Route) { a.page(c, r) }).Fill()
-		a.dialogs(c)
-		return
-	}
-	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-		side := ui.Column(c).Width(a.s.SidebarWidth).Shrink(0).Background(t.Surface)
-		side.Children(func() { a.sidebar(c) })
-		handle := ui.Box(c).Width(1).Background(t.Border).Shrink(0)
-		a.resizer(c, handle, &a.s.SidebarWidth, 1, 170, 360)
+// inViewer reports whether the viewer shows, taking the whole window.
+func (a *App) inViewer() bool { return strings.HasPrefix(a.router.Path(), "/post/") }
 
-		main := ui.Column(c).Grow(1).MinWidth(0)
-		// Posts dragged out of the window don't upload again.
-		formats := dropFormats
-		if a.draggingOut {
-			formats = transfer.DropOptions{}
-		}
-		offer, dragging := ui.DataDragOver(main, formats)
-		dropping := (dragging && a.acceptsDrop(offer)) || (main.FileDragOver() && !a.draggingOut)
-		if drop, ok := ui.DropData(main, formats); ok {
-			a.received(drop.Data)
-		}
-		if files := main.DroppedFiles(); files != nil && !a.draggingOut {
-			a.up.addFiles(files)
-			a.goUploads()
-		}
-		main.Children(func() {
-			a.toolbar(c)
-			ui.Box(c).Grow(1).MinHeight(0).Children(func() {
-				a.router.View(c, func(r *ui.Route) { a.page(c, r) }).Fill()
-				if dropping {
-					ui.Column(c).Absolute().Top(8).Left(8).Right(8).Bottom(8).Center().Gap(8).PassThrough().
-						Radius(12).Border(2, t.Accent).BorderStyle(ui.BorderDashed).Background(t.Background.Alpha(0.85)).Children(func() {
-						ui.Icon(c, iconUpload).FontSize(40).TextColor(t.Accent)
-						ui.Text(c, "Drop to upload").FontSize(18).Bold()
-						if tags := a.contextTags(); len(tags) > 0 {
-							ui.Text(c, "Tagged "+strings.Join(tags, ", ")).TextColor(t.TextMuted)
-						}
-					})
+func (a *App) mainView(sess *session) {
+	a.globalShortcuts()
+	sideW := settingSignal(a, func(st *settings.Settings) *float32 { return &st.SidebarWidth }, true)
+	dragging := ui.NewSignal(false)
+	filesOver := ui.NewSignal(false)
+	dropping := func() bool { return !a.draggingOut.Get() && (dragging.Get() || filesOver.Get()) }
+	ui.Box().Style(fill).Children(func() {
+		ui.Split(sideW, func() {
+			ui.Column().Style(fill, s.Background(s.Palette.Surface)).Children(func() { a.sidebar(sess) })
+		}, func() {
+			ui.Column().Style(fill, s.MinWidth(0)).OnDataDragOver(func(offer transfer.Offer, over bool) {
+				dragging.Set(over && a.acceptsDrop(offer))
+			}).OnDataDrop(dropFormats, func(d transfer.Drop) {
+				dragging.Set(false)
+				if !a.draggingOut.Peek() {
+					a.received(d.Data)
 				}
+			}).OnFileDragOver(filesOver.Set).OnFileDrop(func(files []string) {
+				filesOver.Set(false)
+				if !a.draggingOut.Peek() {
+					a.up.addFiles(files)
+					a.goUploads()
+				}
+			}).Children(func() {
+				a.toolbar(sess)
+				ui.Box().Style(grow, s.MinHeight(0)).Children(func() {
+					a.router.View(a.page).Style(fill)
+					ui.Show(dropping, func() {
+						ui.Column().PassThrough(true).Style(
+							s.Position(s.Absolute), s.Insets(8), centered, s.Gap(8), s.Radius(12),
+							s.BorderWidth(2), s.BorderColor(s.Palette.Accent), s.BorderStyle(s.Dashed),
+							s.Background(s.Palette.Background.Alpha(0.85)),
+						).Children(func() {
+							ui.Icon(iconUpload).Style(s.FontSize(40), s.TextColor(s.Palette.Accent))
+							ui.Text("Drop to upload").Style(s.FontSize(18), bold)
+							ui.Text(func() string {
+								if tags := a.contextTags(); len(tags) > 0 {
+									return "Tagged " + strings.Join(tags, ", ")
+								}
+								return ""
+							}).Style(muted)
+						})
+					})
+				})
 			})
-		})
+		}).Limits(ui.SplitLimits{FirstMin: 170, FirstMax: 360}).Gap(0).Style(fill).Hidden(a.inViewer)
+		ui.Show(a.inViewer, a.viewerView)
 	})
-	a.dialogs(c)
+	a.dialogs()
 }
 
-// dialogs builds the dialogs any page may open.
-func (a *App) dialogs(c *ui.Context) {
-	a.confirmView(c)
-	a.searchEditorView(c)
-	a.paletteView(c)
-	a.shortcutsView(c)
-	a.poolPickerView(c)
-	a.mergeView(c)
-	a.similarView(c)
+// dialogs makes the dialogs any page may open.
+func (a *App) dialogs() {
+	a.confirmView()
+	a.searchEditorView()
+	a.paletteView()
+	a.shortcutsView()
+	a.poolPickerView()
+	a.mergeView()
+	a.similarView()
 }
 
 // acceptsDrop reports whether a drag offers something to upload.
 func (a *App) acceptsDrop(o transfer.Offer) bool {
 	_, ok := o.Preferred(dropFormats.Formats...)
 	return ok
-}
-
-// resizer makes a thin element resize a panel by dragging it: dir is 1 for a
-// panel on its left, -1 for one on its right.
-func (a *App) resizer(c *ui.Context, line ui.Element, width *float32, dir, lo, hi float32) {
-	line.Children(func() {
-		grip := ui.Box(c).Absolute().Top(0).Bottom(0).Left(-3).Width(7).Cursor(ui.CursorResizeEW).ZIndex(5)
-		if dx, _, held := grip.Dragged(); held {
-			*width = min(hi, max(lo, *width+dir*dx))
-		}
-		if _, _, ended := grip.DragEnded(); ended {
-			a.save()
-		}
-	})
 }
 
 // contextTags returns the tags uploads take from the page shown: those of
@@ -191,40 +183,45 @@ func (a *App) goUploads() {
 	}
 }
 
-func (a *App) globalShortcuts(c *ui.Context) {
-	if c.Shortcut(ui.Cmd, ui.KeyF) || (a.keys(c) && (c.Shortcut(0, ui.KeySlash) || c.Shortcut(0, ui.KeyQ))) {
-		a.searchFocus.SelectAll()
+func (a *App) globalShortcuts() {
+	search := func() {
+		if in := a.searchInput; in != nil {
+			in.Focus()
+			in.SetTextSelection(0, math.MaxInt)
+		}
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyJ) {
-		a.openPalette()
+	keys := func(fn func()) func() {
+		return func() {
+			if a.keys() {
+				fn()
+			}
+		}
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyU) {
-		a.chooseUploads()
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyComma) {
-		a.router.Push("/settings")
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyR) || c.Shortcut(0, ui.KeyF5) {
-		a.refresh()
-	}
-	if a.keys(c) && c.Shortcut(ui.Shift, ui.KeySlash) {
-		a.shortcutsOpen = true
-	}
-	if !c.FocusTakesText() && c.Shortcut(ui.Cmd, ui.KeyV) {
-		a.paste(c)
-	}
+	ui.Shortcut(ui.Cmd, ui.KeyF, search)
+	ui.Shortcut(0, ui.KeySlash, keys(search))
+	ui.Shortcut(0, ui.KeyQ, keys(search))
+	ui.Shortcut(ui.Cmd, ui.KeyJ, a.openPalette)
+	ui.Shortcut(ui.Cmd, ui.KeyU, a.chooseUploads)
+	ui.Shortcut(ui.Cmd, ui.KeyComma, func() { a.router.Push("/settings") })
+	ui.Shortcut(ui.Cmd, ui.KeyR, a.refresh)
+	ui.Shortcut(0, ui.KeyF5, a.refresh)
+	ui.Shortcut(ui.Shift, ui.KeySlash, keys(func() { a.shortcutsOpen.Set(true) }))
+	ui.Shortcut(ui.Cmd, ui.KeyV, func() {
+		if !a.ctx.FocusTakesText() {
+			a.paste()
+		}
+	})
 }
 
 // keys reports whether single keys act as shortcuts now: the settings let
 // them, and the focus takes no text.
-func (a *App) keys(c *ui.Context) bool {
-	return !a.s.NoKeyShortcuts && !c.FocusTakesText()
+func (a *App) keys() bool {
+	return !a.cfg.Peek().NoKeyShortcuts && !a.ctx.FocusTakesText()
 }
 
 // paste uploads what the clipboard holds: files, a picture or links.
-func (a *App) paste(c *ui.Context) {
-	d := c.Services().ReadClipboardData(transfer.FileList, transfer.PNG, transfer.URIList, transfer.Text)
-	a.received(d)
+func (a *App) paste() {
+	a.received(a.ctx.Clipboard().Data(transfer.FileList, transfer.PNG, transfer.URIList, transfer.Text))
 }
 
 // chooseUploads asks for files to upload.
@@ -263,134 +260,145 @@ func (a *App) refresh() {
 	case p == "/pools":
 		a.pools.reload(a)
 	case p == "/":
-		a.home.loaded = false
+		a.home.reload(a)
 	case p == "/history":
 		a.history.reload(a)
 	case p == "/comments":
 		a.comms.reload(a)
 	case p == "/users":
 		a.users.reload(a)
+	case strings.HasPrefix(p, "/user/") && a.account != nil:
+		a.account.load(a)
 	}
 	a.refreshCategories()
 }
 
-// page builds the page of a route.
-func (a *App) page(c *ui.Context, r *ui.Route) {
+// page makes the page of a route.
+func (a *App) page(r *ui.Route) {
 	switch {
 	case r.Match("/"):
 		r.Title("Overview")
-		a.homeView(c)
+		a.homeView()
 	case r.Match("/posts"):
 		r.Title("Posts")
-		a.libraryView(c, a.router.Query("q"))
+		a.libraryView(r)
 	case r.Match("/post/{id}"):
-		id, _ := strconv.ParseInt(r.Param("id"), 10, 64)
+		// The viewer shows over the window, leaving the library as it was.
 		r.Title("Post " + r.Param("id"))
-		a.viewerView(c, id, a.router.Query("q"))
 	case r.Match("/uploads"):
 		r.Title("Uploads")
-		a.uploadsView(c)
+		a.uploadsView()
 	case r.Match("/tags"):
 		r.Title("Tags")
-		a.tagsView(c)
+		a.tagsView()
 	case r.Match("/pools"):
 		r.Title("Pools")
-		a.poolsView(c)
+		a.poolsView()
 	case r.Match("/pool/{id}"):
 		id, _ := strconv.ParseInt(r.Param("id"), 10, 64)
 		r.Title("Pool")
-		a.poolView(c, id)
+		a.poolView(id)
 	case r.Match("/categories"):
 		r.Title("Categories")
-		a.categoriesView(c)
+		a.categoriesView()
 	case r.Match("/comments"):
 		r.Title("Comments")
-		a.commentsView(c)
+		a.commentsView()
 	case r.Match("/history"):
 		r.Title("History")
-		a.historyView(c)
+		a.historyView()
 	case r.Match("/users"):
 		r.Title("Users")
-		a.usersView(c)
+		a.usersView()
 	case r.Match("/user/{name}"):
 		r.Title(r.Param("name"))
-		a.userView(c, r.Param("name"))
+		a.userView(r.Param("name"))
 	case r.Match("/settings"):
 		r.Title("Settings")
-		a.settingsView(c)
+		a.settingsView()
 	case r.Match("/help"):
 		r.Title("Help")
-		a.helpView(c)
+		a.helpView()
 	default:
-		ui.Column(c).Fill().Center().Children(func() {
-			ui.Text(c, "Nothing here").TextColor(c.Theme().TextMuted)
+		ui.Column().Style(fill, centered).Children(func() {
+			ui.Text("Nothing here").Style(muted)
 		})
 	}
 }
 
-func (a *App) toolbar(c *ui.Context) {
-	t := c.Theme()
-	bar := c.TitleBar()
-	path := a.router.Path()
-	if path == "/posts" {
-		if q := a.router.Query("q"); q != a.lastQuery || !a.queryShown {
-			a.lastQuery, a.searchText, a.queryShown = q, q, true
-		}
-	} else if a.queryShown {
-		a.searchText, a.queryShown = "", false
-	}
-	ui.Row(c).Height(max(48, bar.Height)).Shrink(0).Padding(0, max(12, bar.Right+8), 0, 12).Gap(6).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
-		ui.BackButton(c, a.router)
-		ui.ForwardButton(c, a.router)
-		a.searchField(c)
-		ui.Spacer(c)
-		up := ui.PrimaryButton(c, "").Label("Upload").Tooltip("Upload files (Ctrl+U)").Children(func() {
-			ui.Icon(c, iconUpload)
-			ui.Text(c, "Upload").SingleLine()
-		})
-		if !a.sess.can("post_create") {
-			up.Disabled(true)
-		}
-		if up.Clicked() {
-			if len(a.up.items) > 0 && path != "/uploads" {
+func (a *App) toolbar(sess *session) {
+	bar := ui.Current().TitleBar()
+	ui.Row().DragWindow().Style(
+		noShrink, s.Gap(6), s.Align(s.Center), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border),
+		s.Dynamic(func() s.Attr {
+			b := bar.Get()
+			return s.Of(s.Height(max(48, b.Height)), s.Padding(0, max(12, b.Right+8), 0, 12))
+		}),
+	).Children(func() {
+		ui.BackButton(a.router)
+		ui.ForwardButton(a.router)
+		a.searchField()
+		ui.Spacer()
+		ui.PrimaryButton("").Label("Upload").Tooltip("Upload files (Ctrl+U)").Disabled(!sess.can("post_create")).OnClick(func() {
+			if len(a.up.items.Peek()) > 0 && a.router.Path() != "/uploads" {
 				a.goUploads()
 			} else {
 				a.chooseUploads()
 			}
-		}
+		}).Children(func() {
+			ui.Icon(iconUpload)
+			ui.Text("Upload").Style(oneLine)
+		})
 	})
 }
 
-func (a *App) searchField(c *ui.Context) {
-	prefix, term, ok := lastToken(a.searchText)
-	var suggestions []string
-	if ok {
-		for _, n := range a.searchTags.names() {
+func (a *App) searchField() {
+	type shown struct {
+		posts bool
+		q     string
+	}
+	// The field shows the search of the library, and empties elsewhere.
+	ui.Watch(func() shown {
+		if a.router.Path() == "/posts" {
+			return shown{true, a.router.Query("q")}
+		}
+		return shown{}
+	}, func(v, prev shown) {
+		if v != prev {
+			a.searchText.Set(v.q)
+		}
+	})
+	tc := a.searchTags
+	tc.follow(a)
+	ui.Watch(a.searchText.Get, func(text, _ string) {
+		_, term, ok := lastToken(text)
+		if !ok {
+			term = ""
+		}
+		tc.query.Set(term)
+	})
+	suggestions := ui.NewMemoFunc(func() []string {
+		prefix, term, ok := lastToken(a.searchText.Get())
+		if !ok {
+			return nil
+		}
+		var out []string
+		for _, n := range tc.names() {
 			if n != term {
-				suggestions = append(suggestions, prefix+oxibooru.Escape(n))
+				out = append(out, prefix+oxibooru.Escape(n))
 			}
 		}
-	}
-	f := ui.Autocomplete(c.Key("search"), &a.searchText, suggestions).Placeholder("Search tags, or id:12 type:video sort:score…").
-		Label("Search").Width(420).MinWidth(160).Shrink(1).Bind(&a.searchFocus)
-	if ok {
-		a.searchTags.Query = term
-	} else {
-		a.searchTags.Query = ""
-	}
-	a.searchTags.update(a, c, f.Changed())
-	if f.Submitted() {
-		q := strings.TrimSpace(a.searchText)
+		return out
+	}, nil)
+	a.searchInput = ui.Autocomplete(a.searchText, suggestions).Placeholder("Search tags, or id:12 type:video sort:score…").OnSubmit(func() {
+		q := strings.TrimSpace(a.searchText.Peek())
 		if a.router.Path() != "/posts" || q != a.router.Query("q") {
 			a.router.Push(postsURL(q))
 		}
-	}
-	help := iconButton(c.Key("searchhelp"), iconInfo, "Search syntax")
-	if help.Clicked() {
-		a.searchHelp = !a.searchHelp
-	}
-	ui.Popover(c, help, &a.searchHelp, func() { a.searchHelpView(c) })
+	})
+	a.searchInput.Label("Search").Style(s.Width(420), s.MinWidth(160), s.Shrink(1))
+	help := iconButton(iconInfo, "Search syntax").OnClick(func() { a.searchHelp.Set(!a.searchHelp.Peek()) })
+	ui.Popover(help, a.searchHelp, func(ui.Element) { a.searchHelpView() })
 }
 
 var searchExamples = []struct{ token, about string }{
@@ -412,178 +420,192 @@ var searchExamples = []struct{ token, about string }{
 	{`re\:zero`, "a backslash escapes : * , and a leading -"},
 }
 
-func (a *App) searchHelpView(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Gap(8).Width(440).Children(func() {
-		ui.Text(c, "Search").Bold()
-		ui.Grid(c).ColumnTracks(ui.FitContent(), ui.Fr(1)).GapX(14).GapY(6).Children(func() {
+func (a *App) searchHelpView() {
+	ui.Column().Style(s.Gap(8), s.Width(440)).Children(func() {
+		ui.Text("Search").Style(bold)
+		grid2(14, 6).Children(func() {
 			for _, ex := range searchExamples {
-				tok := ex.token
-				if ui.Link(c.Key(tok), tok, "").FontSize(13).Clicked() {
-					a.searchText = strings.TrimSpace(a.searchText + " " + tok)
-					a.searchHelp = false
-					a.searchFocus.Focus()
-				}
-				ui.Text(c, ex.about).FontSize(12).TextColor(t.TextMuted)
+				ui.Link(ex.token, "").Style(s.FontSize(13)).OnClick(func() {
+					a.searchText.Set(strings.TrimSpace(a.searchText.Peek() + " " + ex.token))
+					a.searchHelp.Set(false)
+					if a.searchInput != nil {
+						a.searchInput.Focus()
+					}
+				})
+				ui.Text(ex.about).Style(small, muted)
 			}
 		})
-		ui.Text(c, "Tokens join with spaces. A minus before any token excludes it; ranges take a..b, lists a,b,c.").
-			FontSize(12).TextColor(t.TextMuted)
+		ui.Text("Tokens join with spaces. A minus before any token excludes it; ranges take a..b, lists a,b,c.").
+			Style(small, muted, s.Wrap(true))
 	})
 }
 
-// sidebar lists the places of the library and the server.
-func (a *App) sidebar(c *ui.Context) {
-	t := c.Theme()
-	s := a.sess
-	bar := c.TitleBar()
-	ui.Column(c).Height(max(bar.Bottom, 0)).Shrink(0).DragWindow()
-	ui.Row(c).Padding(10, 14, 6).Gap(8).AlignItems(ui.Center).DragWindow().Children(func() {
-		ui.Icon(c, iconLibrary).TextColor(t.Accent)
-		ui.Text(c, cmp.Or(s.profile.Name, "Oxibooru")).Bold().SingleLine().Grow(1)
-	})
+// sidebarLocation returns the item of the sidebar the page shown is under.
+func (a *App) sidebarLocation() string {
 	loc := a.router.Location()
 	switch {
 	case strings.HasPrefix(loc, "/pool/"):
-		loc = "/pools"
+		return "/pools"
 	case strings.HasPrefix(loc, "/user/"):
-		loc = "/users"
+		return "/users"
 	}
-	chosen := loc
-	me := ""
-	if s.user != nil {
-		me = s.user.Name
-	}
-	side := ui.Sidebar(c, &chosen, func() {
-		ui.SidebarSection(c, "Library", nil, func() {
-			ui.SidebarItem(c, "/", iconHome, "Overview")
-			ui.SidebarItem(c, "/posts", iconLibrary, "All Posts")
-			if me != "" {
-				ui.SidebarItem(c, postsURL("special:fav"), iconHeart, "Favorites")
-				ui.SidebarItem(c, postsURL("special:liked"), iconThumbUp, "Liked")
-				ui.SidebarItem(c, postsURL("uploader:"+oxibooru.Escape(me)), iconUser, "My Uploads")
-			}
-			ui.SidebarItem(c, postsURL("sort:random"), iconShuffle, "Random")
-			up := ui.SidebarItem(c, "/uploads", iconUpload, "Uploads")
-			if n := a.up.pendingCount(); n > 0 {
-				up.Children(func() { ui.Badge(c, strconv.Itoa(n)) })
-			}
-		})
-		a.savedSearches(c, loc, c.Focused(a.sideFocus))
-		ui.SidebarSection(c, "Organize", nil, func() {
-			ui.SidebarItem(c, "/tags", iconTag, "Tags")
-			ui.SidebarItem(c, "/pools", iconLayers, "Pools")
-			if s.can("tag_category_list") {
-				ui.SidebarItem(c, "/categories", iconPalette, "Categories")
-			}
-		})
-		ui.SidebarSection(c, "Server", nil, func() {
-			ui.SidebarItem(c, "/comments", iconComment, "Comments")
-			if s.can("snapshot_list") || s.rank().Level() >= oxibooru.Power.Level() {
-				ui.SidebarItem(c, "/history", iconHistory, "History")
-			}
-			if s.can("user_list") {
-				ui.SidebarItem(c, "/users", iconUsers, "Users")
-			}
-			ui.SidebarItem(c, "/help", iconInfo, "Help")
-		})
-	}).Grow(1).Label("Places").Bind(&a.sideFocus)
-	switch {
-	case !side.Changed() || chosen == a.router.Location():
-	case chosen == newSearchID:
-		a.editSearch(-1, settings.SavedSearch{})
-	default:
-		a.router.Push(chosen)
-	}
-	a.accountButton(c)
+	return loc
 }
 
-func (a *App) accountButton(c *ui.Context) {
-	t := c.Theme()
-	s := a.sess
-	name, sub := "Guest", s.profile.URL
-	if s.user != nil {
-		name, sub = s.user.Name, string(s.user.Rank)
-	}
-	row := ui.ButtonBase(c.Key("account")).Row().Padding(8, 10).Gap(8).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Label("Account menu")
-	if row.Hovered() {
-		row.Background(t.SurfaceHover)
-	}
-	row.Children(func() {
-		var pic ui.ImageSource
-		if s.user != nil && s.user.AvatarURL != "" {
-			pic, _ = netimage.Load(c, s.client.DataURL(s.user.AvatarURL), netimage.Options{MaxSide: 96})
-		}
-		avatar(c, name, pic, 28)
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			ui.Text(c, name).Bold().SingleLine()
-			ui.Text(c, sub).FontSize(11).TextColor(t.TextMuted).SingleLine()
-		})
-		ui.Icon(c, iconChevronD).TextColor(t.TextMuted)
+// sidebar lists the places of the library and the server.
+func (a *App) sidebar(sess *session) {
+	bar := ui.Current().TitleBar()
+	ui.Column().DragWindow().Style(noShrink, s.Height(func() float32 { return max(bar.Get().Bottom, 0) }))
+	ui.Row().DragWindow().Style(s.Padding(10, 14, 6), s.Gap(8), s.Align(s.Center)).Children(func() {
+		ui.Icon(iconLibrary).Style(s.TextColor(s.Palette.Accent))
+		ui.Text(func() string { return cmp.Or(sess.name.Get(), "Oxibooru") }).Style(bold, oneLine, grow)
 	})
-	row.PopoverMenuButton(func(m *ui.Menu) {
-		if s.user != nil && m.Item("Account").Chosen() {
-			a.router.Push("/user/" + url.PathEscape(s.user.Name))
+	chosen := ui.NewSignal(a.sidebarLocation())
+	ui.Watch(a.sidebarLocation, func(loc, _ string) { chosen.Set(loc) })
+	ui.Watch(chosen.Get, func(id, _ string) {
+		loc := a.sidebarLocation()
+		switch {
+		case id == loc:
+		case id == newSearchID:
+			chosen.Set(loc)
+			a.editSearch(-1, settings.SavedSearch{})
+		default:
+			a.router.Push(id)
 		}
-		if m.Item("Settings").Shortcut(ui.Cmd, ui.KeyComma).Chosen() {
-			a.router.Push("/settings")
-		}
-		if m.Item("Help").Chosen() {
-			a.router.Push("/help")
-		}
-		if m.Item("Keyboard Shortcuts").Shortcut(ui.Shift, ui.KeySlash).Chosen() {
-			a.shortcutsOpen = true
-		}
-		m.Separator()
-		if m.Item("Switch Server…").Chosen() {
-			a.switchServer()
-		}
-		if s.user != nil {
-			if m.Item("Sign Out").Chosen() {
-				a.signOut()
+	})
+	me := ""
+	if u := sess.me(); u != nil {
+		me = u.Name
+	}
+	var side ui.Element
+	side = ui.Sidebar(chosen, func() {
+		ui.SidebarSection("Library", nil, func() {
+			ui.SidebarItem("/", iconHome, "Overview")
+			ui.SidebarItem("/posts", iconLibrary, "All Posts")
+			if me != "" {
+				ui.SidebarItem(postsURL("special:fav"), iconHeart, "Favorites")
+				ui.SidebarItem(postsURL("special:liked"), iconThumbUp, "Liked")
+				ui.SidebarItem(postsURL("uploader:"+oxibooru.Escape(me)), iconUser, "My Uploads")
 			}
-		} else if m.Item("Sign In…").Chosen() {
-			p := s.profile
-			a.switchServer()
-			a.connect = connectPage{step: stepSignIn, url: p.URL, profile: p.ID, endpoint: &oxibooru.Endpoint{API: p.API, Site: p.Site}, serverName: p.Name}
+			ui.SidebarItem(postsURL("sort:random"), iconShuffle, "Random")
+			ui.SidebarItem("/uploads", iconUpload, "Uploads").Children(func() {
+				ui.Show(func() bool { return a.up.pendingCount() > 0 }, func() {
+					ui.Badge(func() string { return strconv.Itoa(a.up.pendingCount()) })
+				})
+			})
+		})
+		a.savedSearches(chosen, func() bool { return side.FocusWithin() })
+		ui.SidebarSection("Organize", nil, func() {
+			ui.SidebarItem("/tags", iconTag, "Tags")
+			ui.SidebarItem("/pools", iconLayers, "Pools")
+			if sess.can("tag_category_list") {
+				ui.SidebarItem("/categories", iconPalette, "Categories")
+			}
+		})
+		ui.SidebarSection("Server", nil, func() {
+			ui.SidebarItem("/comments", iconComment, "Comments")
+			if sess.can("snapshot_list") || sess.rank().Level() >= oxibooru.Power.Level() {
+				ui.SidebarItem("/history", iconHistory, "History")
+			}
+			if sess.can("user_list") {
+				ui.SidebarItem("/users", iconUsers, "Users")
+			}
+			ui.SidebarItem("/help", iconInfo, "Help")
+		})
+	}).Label("Places").Style(grow)
+	a.accountButton(sess)
+}
+
+func (a *App) accountButton(sess *session) {
+	name := func() string {
+		if u := sess.user.Get(); u != nil {
+			return u.Name
 		}
-	}, ui.PopoverMenuButtonOptions{At: ui.AnchorTopStart, Self: ui.AnchorBottomStart})
+		return "Guest"
+	}
+	ui.ButtonBase().Label("Account menu").Style(
+		s.Direction(s.Horizontal), s.Padding(8, 10), s.Gap(8), s.Align(s.Center), topBorder,
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+	).Children(func() {
+		ui.DynamicOn(func() string {
+			if u := sess.user.Get(); u != nil {
+				return u.AvatarURL
+			}
+			return ""
+		}, func(avatarURL string) {
+			var pic ui.Reader[ui.ImageSource]
+			if avatarURL != "" {
+				pic = netimage.Load(sess.client.DataURL(avatarURL), netimage.Options{MaxSide: 96})
+			}
+			avatar(name, pic, 28)
+		})
+		ui.Column().Style(grow, s.MinWidth(0)).Children(func() {
+			ui.Text(name).Style(bold, oneLine)
+			ui.Text(func() string {
+				if u := sess.user.Get(); u != nil {
+					return string(u.Rank)
+				}
+				return sess.profile.URL
+			}).Style(s.FontSize(11), muted, oneLine)
+		})
+		ui.Icon(iconChevronD).Style(muted)
+	}).PopoverMenuButton(func(m *ui.Menu) {
+		me := sess.me()
+		if me != nil {
+			m.Item("Account").OnClick(func() { a.router.Push("/user/" + url.PathEscape(me.Name)) })
+		}
+		m.Item("Settings").Shortcut(ui.Cmd, ui.KeyComma).OnClick(func() { a.router.Push("/settings") })
+		m.Item("Help").OnClick(func() { a.router.Push("/help") })
+		m.Item("Keyboard Shortcuts").Shortcut(ui.Shift, ui.KeySlash).OnClick(func() { a.shortcutsOpen.Set(true) })
+		m.Separator()
+		m.Item("Switch Server…").OnClick(a.switchServer)
+		if me != nil {
+			m.Item("Sign Out").OnClick(a.signOut)
+		} else {
+			m.Item("Sign In…").OnClick(func() {
+				p := sess.profile
+				a.switchServer()
+				a.connect.signInTo(p)
+				a.connect.user.Set("")
+			})
+		}
+	}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideTop}})
 }
 
 // avatar shows a user's picture, or their initials while it loads.
-func avatar(c *ui.Context, name string, pic ui.ImageSource, size float32) ui.Element {
-	t := c.Theme()
-	if pic != nil {
-		return ui.Image(c, pic).Size(size, size).Radius(size / 2).Fit(ui.Cover).Shrink(0)
+func avatar(name func() string, pic ui.Reader[ui.ImageSource], size float32) {
+	round := s.Of(s.Size(size, s.Length(size)), s.Radius(size/2), noShrink)
+	initials := func() {
+		ui.Box().Style(round, centered, s.Background(s.Palette.Accent.Alpha(0.2))).Children(func() {
+			ui.Text(func() string {
+				if n := name(); n != "" {
+					return strings.ToUpper(string([]rune(n)[:1]))
+				}
+				return "?"
+			}).Style(s.FontSize(size*0.45), bold, s.TextColor(s.Palette.Accent))
+		})
 	}
-	initial := "?"
-	if name != "" {
-		initial = strings.ToUpper(string([]rune(name)[:1]))
+	if pic == nil {
+		initials()
+		return
 	}
-	return ui.Box(c).Size(size, size).Radius(size / 2).Shrink(0).Center().Background(t.Accent.Alpha(0.2)).Children(func() {
-		ui.Text(c, initial).FontSize(size * 0.45).Bold().TextColor(t.Accent)
-	})
+	ui.Show(func() bool { return pic.Get() != nil }, func() {
+		ui.Image(pic.Get).Fit(ui.Cover).Style(round)
+	}, initials)
 }
 
 // shortcutsView lists the keyboard's shortcuts.
-func (a *App) shortcutsView(c *ui.Context) {
-	if !a.shortcutsOpen {
-		return
-	}
-	t := c.Theme()
-	rows := shortcutRows
-	ui.Modal(c, &a.shortcutsOpen, func() {
-		ui.Text(c, "Keyboard Shortcuts").FontSize(16).Bold()
-		ui.Grid(c).ColumnTracks(ui.FitContent(), ui.Fr(1)).GapX(24).GapY(8).Width(380).Children(func() {
-			for _, r := range rows {
-				ui.Text(c, r[0]).FontFeatures("tnum").TextColor(t.TextMuted)
-				ui.Text(c, r[1])
+func (a *App) shortcutsView() {
+	ui.Dialog(a.shortcutsOpen, func(ui.Element) {
+		ui.Text("Keyboard Shortcuts").Style(s.FontSize(16), bold)
+		grid2(24, 8).Style(s.Width(380)).Children(func() {
+			for _, r := range shortcutRows {
+				ui.Text(r[0]).Style(tnum, muted)
+				ui.Text(r[1])
 			}
 		})
-		ui.Row(c).Justify(ui.End).Children(func() {
-			if ui.Button(c, "Close").Clicked() {
-				a.shortcutsOpen = false
-			}
+		ui.Row().Style(s.Justify(s.End)).Children(func() {
+			ui.Button("Close").OnClick(func() { a.shortcutsOpen.Set(false) })
 		})
 	})
 }

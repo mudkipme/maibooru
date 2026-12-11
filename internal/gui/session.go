@@ -3,11 +3,13 @@ package gui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"slices"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
 	"github.com/mudkipme/maibooru/internal/settings"
@@ -20,100 +22,119 @@ type session struct {
 	profile  settings.Profile
 	client   *oxibooru.Client
 	info     *oxibooru.Info
-	user     *oxibooru.User
-	tagCats  []oxibooru.TagCategory
-	poolCats []oxibooru.PoolCategory
-	ready    bool
-	err      error
-	counts   map[string]*postCount
+	name     *ui.Signal[string]
+	user     *ui.Signal[*oxibooru.User]
+	tagCats  *ui.Signal[[]oxibooru.TagCategory]
+	poolCats *ui.Signal[[]oxibooru.PoolCategory]
+	ready    *ui.Signal[bool]
+	counts   *ui.Store[map[string]postCount]
 }
 
-// rank returns the rank of the user, anonymous for none.
-func (s *session) rank() oxibooru.Rank {
-	if s.user == nil {
-		return oxibooru.Anonymous
+func newSession(ctx context.Context, cancel context.CancelFunc, p settings.Profile, client *oxibooru.Client) *session {
+	return &session{
+		ctx: ctx, cancel: cancel, profile: p, client: client,
+		name:     ui.NewSignal(p.Name),
+		user:     ui.NewSignal[*oxibooru.User](nil),
+		tagCats:  ui.NewSignalFunc[[]oxibooru.TagCategory](nil, nil),
+		poolCats: ui.NewSignalFunc[[]oxibooru.PoolCategory](nil, nil),
+		ready:    ui.NewSignal(false),
+		counts:   ui.NewStore(map[string]postCount{}),
 	}
-	return s.user.Rank
+}
+
+// me returns the user signed in, nil for a guest.
+func (sess *session) me() *oxibooru.User { return sess.user.Peek() }
+
+// rank returns the rank of the user, anonymous for none.
+func (sess *session) rank() oxibooru.Rank {
+	if u := sess.me(); u != nil {
+		return u.Rank
+	}
+	return oxibooru.Anonymous
 }
 
 // can reports whether the user has a privilege.
-func (s *session) can(privilege string) bool {
-	if s.info == nil {
+func (sess *session) can(privilege string) bool {
+	if sess.info == nil {
 		return false
 	}
-	return s.info.Config.Can(s.rank(), privilege)
+	return sess.info.Config.Can(sess.rank(), privilege)
 }
 
 // isMe reports whether name is the user signed in.
-func (s *session) isMe(name string) bool {
-	return s.user != nil && strings.EqualFold(s.user.Name, name)
+func (sess *session) isMe(name string) bool {
+	u := sess.me()
+	return u != nil && strings.EqualFold(u.Name, name)
 }
 
 // safetyEnabled reports whether the server rates posts' safety.
-func (s *session) safetyEnabled() bool { return s.info != nil && s.info.Config.EnableSafety }
+func (sess *session) safetyEnabled() bool { return sess.info != nil && sess.info.Config.EnableSafety }
 
-// tagColor returns the color of a tag category.
-func (s *session) tagColor(category string, t *ui.Theme) ui.Color {
-	for _, cat := range s.tagCats {
+// tagColor returns the color of a tag category, following the categories.
+func (sess *session) tagColor(category string) s.Color {
+	for _, cat := range sess.tagCats.Get() {
 		if cat.Name == category {
-			return categoryColor(cat.Color, t)
+			return categoryColor(cat.Color)
 		}
 	}
-	return t.Text
+	return s.Palette.Text
 }
 
 // tagCategoryNames returns the names of the tag categories, in order.
-func (s *session) tagCategoryNames() []string {
-	names := make([]string, 0, len(s.tagCats))
-	for _, c := range s.tagCats {
+func (sess *session) tagCategoryNames() []string {
+	cats := sess.tagCats.Get()
+	names := make([]string, 0, len(cats))
+	for _, c := range cats {
 		names = append(names, c.Name)
 	}
 	return names
 }
 
 // defaultTagCategory returns the category new tags get.
-func (s *session) defaultTagCategory() string {
-	for _, c := range s.tagCats {
+func (sess *session) defaultTagCategory() string {
+	cats := sess.tagCats.Peek()
+	for _, c := range cats {
 		if c.Default {
 			return c.Name
 		}
 	}
-	if len(s.tagCats) > 0 {
-		return s.tagCats[0].Name
+	if len(cats) > 0 {
+		return cats[0].Name
 	}
 	return ""
 }
 
 // defaultPoolCategory returns the category new pools get.
-func (s *session) defaultPoolCategory() string {
-	for _, c := range s.poolCats {
+func (sess *session) defaultPoolCategory() string {
+	cats := sess.poolCats.Peek()
+	for _, c := range cats {
 		if c.Default {
 			return c.Name
 		}
 	}
-	if len(s.poolCats) > 0 {
-		return s.poolCats[0].Name
+	if len(cats) > 0 {
+		return cats[0].Name
 	}
 	return ""
 }
 
 // categoryColor turns a category's color, as CSS writes it, into a color
 // that reads on the theme's background.
-func categoryColor(css string, t *ui.Theme) ui.Color {
+func categoryColor(css string) s.Color {
 	css = strings.TrimSpace(css)
 	if css == "" || css == "default" {
-		return t.Text
+		return s.Palette.Text
 	}
 	if !strings.HasPrefix(css, "#") {
 		if hex, ok := cssColors[strings.ToLower(css)]; ok {
 			css = hex
 		} else {
-			return t.Text
+			return s.Palette.Text
 		}
 	}
-	c := ui.Hex(css)
-	if c.A == 0 && css != "#00000000" {
-		return t.Text
+	c, err := s.ParseHex(css)
+	if err != nil || (c.A == 0 && css != "#00000000") {
+		return s.Palette.Text
 	}
 	return c
 }
@@ -126,6 +147,8 @@ var cssColors = map[string]string{
 	"violet": "#ee82ee", "indigo": "#4b0082", "gold": "#ffd700", "crimson": "#dc143c", "coral": "#ff7f50",
 }
 
+var errNoServer = errors.New("no server chosen")
+
 func tokenKey(profileID string) string { return "token/" + profileID }
 
 // resume connects to a saved server, with the user's token.
@@ -135,8 +158,7 @@ func (a *App) resume(p settings.Profile) {
 		tok, err := a.opts.Secrets.Get(tokenKey(p.ID))
 		if err != nil || len(tok) == 0 {
 			// Signed out, or the token is gone: sign in again.
-			a.connect = connectPage{step: stepSignIn, url: p.URL, profile: p.ID, user: p.User,
-				endpoint: &oxibooru.Endpoint{API: p.API, Site: p.Site}, serverName: p.Name}
+			a.connect.signInTo(p)
 			return
 		}
 		creds = oxibooru.Credentials{User: p.User, Token: string(tok)}
@@ -147,28 +169,27 @@ func (a *App) resume(p settings.Profile) {
 // start opens a session on a profile with credentials, loading what every
 // page needs.
 func (a *App) start(p settings.Profile, creds oxibooru.Credentials) {
-	if a.sess != nil {
-		a.sess.cancel()
+	if old := a.session(); old != nil {
+		old.cancel()
 	}
+	cp := &a.connect
 	client, err := oxibooru.New(p.API, p.Site, oxibooru.WithHTTPClient(a.opts.HTTP), oxibooru.WithCredentials(creds))
 	if err != nil {
-		a.connect.err = err.Error()
-		a.sess = nil
+		cp.err.Set(err.Error())
+		a.sess.Set(nil)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	if a.up.profile != p.ID {
 		// The queue was for another server.
-		a.up = uploads{app: a, profile: p.ID}
+		a.up = newUploads(a, p.ID)
 	}
-	s := &session{ctx: ctx, cancel: cancel, profile: p, client: client}
-	a.sess = s
-	a.feeds, a.insp, a.viewer = nil, inspector{}, viewer{}
-	a.tags, a.cats, a.pools, a.users, a.account, a.history, a.comms, a.home = tagsPage{}, categoriesPage{}, poolsPage{}, usersPage{}, accountPage{}, historyPage{}, commentsPage{}, homePage{}
-	a.router = ui.NewRouter("/posts")
-	a.router.Transition = ui.TransitionNone
-	a.connect.busy = true
-	a.connect.err = ""
+	sess := newSession(ctx, cancel, p, client)
+	a.resetPages()
+	a.router = newRouter("/posts")
+	a.sess.Set(sess)
+	cp.busy.Set(true)
+	cp.err.Set("")
 
 	type loaded struct {
 		info     *oxibooru.Info
@@ -195,36 +216,39 @@ func (a *App) start(p settings.Profile, creds oxibooru.Credentials) {
 		}
 		return l, nil
 	}, func(l loaded, err error) {
-		a.connect.busy = false
+		cp.busy.Set(false)
 		if err != nil {
-			s.err = err
-			a.sess = nil
-			a.connect.err = err.Error()
-			a.connect.url, a.connect.profile = p.URL, p.ID
-			a.connect.endpoint = &oxibooru.Endpoint{API: p.API, Site: p.Site}
-			a.connect.serverName = p.Name
+			a.sess.Set(nil)
+			cp.err.Set(err.Error())
+			cp.url.Set(p.URL)
+			cp.profile = p.ID
+			cp.endpoint.Set(&oxibooru.Endpoint{API: p.API, Site: p.Site})
+			cp.serverName.Set(p.Name)
 			switch oxibooru.StatusOf(err) {
 			case http.StatusUnauthorized, http.StatusForbidden:
-				a.connect.step, a.connect.user = stepSignIn, p.User
-				a.connect.err = "Your sign-in has expired. Sign in again."
+				cp.step.Set(stepSignIn)
+				cp.user.Set(p.User)
+				cp.err.Set("Your sign-in has expired. Sign in again.")
 				_ = a.opts.Secrets.Delete(tokenKey(p.ID))
 			default:
-				a.connect.step = stepServers
-				a.connect.retry = &p
+				cp.step.Set(stepServers)
+				cp.retry.Set(&p)
 			}
 			return
 		}
-		s.info, s.user = l.info, l.user
+		sess.info = l.info
+		sess.user.Set(l.user)
 		a.setTagCategories(l.tagCats)
-		s.poolCats = l.poolCats
-		s.ready = true
+		sess.poolCats.Set(l.poolCats)
 		if l.info.Config.Name != "" && l.info.Config.Name != p.Name {
-			s.profile.Name = l.info.Config.Name
-			a.s.PutProfile(s.profile)
+			sess.profile.Name = l.info.Config.Name
+			sess.name.Set(sess.profile.Name)
+			a.cfg.Update(func(st *settings.Settings) { st.PutProfile(sess.profile) })
 		}
-		a.s.Active = p.ID
+		a.cfg.Update(func(st *settings.Settings) { st.Active = p.ID })
 		a.save()
-		a.connect = connectPage{}
+		cp.reset()
+		sess.ready.Set(true)
 		a.flushWaiting()
 	})
 }
@@ -232,7 +256,7 @@ func (a *App) start(p settings.Profile, creds oxibooru.Credentials) {
 // flushWaiting opens the files and links that waited for the server or
 // the PIN.
 func (a *App) flushWaiting() {
-	if a.sess == nil || !a.sess.ready || a.lock.locked {
+	if !a.ready() {
 		return
 	}
 	waiting := a.waiting
@@ -251,7 +275,7 @@ func (a *App) setTagCategories(cats []oxibooru.TagCategory) {
 	slices.SortStableFunc(cats, func(x, y oxibooru.TagCategory) int {
 		return cmp.Or(cmp.Compare(x.Order, y.Order), strings.Compare(x.Name, y.Name))
 	})
-	a.sess.tagCats = cats
+	a.session().tagCats.Set(cats)
 }
 
 // refreshCategories loads the categories again, after they changed.
@@ -273,38 +297,35 @@ func (a *App) refreshCategories() {
 			return
 		}
 		a.setTagCategories(b.tags)
-		a.sess.poolCats = b.pools
+		a.session().poolCats.Set(b.pools)
 	})
 }
 
 // signOut deletes the session's token and goes back to the servers.
 func (a *App) signOut() {
-	s := a.sess
-	if s == nil {
+	sess := a.session()
+	if sess == nil {
 		return
 	}
-	if creds := s.client.Credentials(); creds.Token != "" {
-		go s.client.DeleteUserToken(context.WithoutCancel(s.ctx), creds.User, creds.Token)
+	if creds := sess.client.Credentials(); creds.Token != "" {
+		go sess.client.DeleteUserToken(context.WithoutCancel(sess.ctx), creds.User, creds.Token)
 	}
-	_ = a.opts.Secrets.Delete(tokenKey(s.profile.ID))
-	s.cancel()
-	p := s.profile
-	a.sess = nil
-	a.s.Active = ""
-	a.save()
-	a.connect = connectPage{step: stepSignIn, url: p.URL, profile: p.ID, user: p.User,
-		endpoint: &oxibooru.Endpoint{API: p.API, Site: p.Site}, serverName: p.Name}
+	_ = a.opts.Secrets.Delete(tokenKey(sess.profile.ID))
+	sess.cancel()
+	p := sess.profile
+	a.sess.Set(nil)
+	a.setting(func(st *settings.Settings) { st.Active = "" })
+	a.connect.signInTo(p)
 }
 
 // switchServer leaves the session for the list of servers.
 func (a *App) switchServer() {
-	if a.sess != nil {
-		a.sess.cancel()
+	if sess := a.session(); sess != nil {
+		sess.cancel()
 	}
-	a.sess = nil
-	a.s.Active = ""
-	a.save()
-	a.connect = connectPage{}
+	a.sess.Set(nil)
+	a.setting(func(st *settings.Settings) { st.Active = "" })
+	a.connect.reset()
 }
 
 // Connecting.
@@ -325,249 +346,316 @@ const (
 )
 
 type connectPage struct {
-	step       connectStep
-	url        string
+	step       *ui.Signal[connectStep]
+	url        *ui.Signal[string]
 	profile    string // the ID of the profile signing in again, if any
-	endpoint   *oxibooru.Endpoint
-	serverName string
-	retry      *settings.Profile
+	endpoint   *ui.Signal[*oxibooru.Endpoint]
+	serverName *ui.Signal[string]
+	retry      *ui.Signal[*settings.Profile]
 
-	mode       int
-	user       string
-	password   string
-	password2  string
-	email      string
-	resetToken string
-	resetSent  bool
-	newPass    string
+	mode       *ui.Signal[int]
+	user       *ui.Signal[string]
+	password   *ui.Signal[string]
+	password2  *ui.Signal[string]
+	email      *ui.Signal[string]
+	resetToken *ui.Signal[string]
+	resetSent  *ui.Signal[bool]
+	newPass    *ui.Signal[string]
 
-	busy bool
-	err  string
+	busy *ui.Signal[bool]
+	err  *ui.Signal[string]
 }
 
-func (a *App) connectView(c *ui.Context) {
-	t := c.Theme()
-	cp := &a.connect
-	if a.sess != nil && !a.sess.ready {
-		ui.Column(c).Fill().Center().Gap(12).Children(func() {
-			ui.Spinner(c)
-			ui.Text(c, "Connecting to "+cmp.Or(a.sess.profile.Name, a.sess.profile.URL)+"…").TextColor(t.TextMuted)
-			if ui.Button(c, "Cancel").Clicked() {
-				a.switchServer()
-			}
-		})
-		return
+func newConnectPage() connectPage {
+	return connectPage{
+		step: ui.NewSignal(stepServers), url: ui.NewSignal(""), endpoint: ui.NewSignal[*oxibooru.Endpoint](nil),
+		serverName: ui.NewSignal(""), retry: ui.NewSignal[*settings.Profile](nil),
+		mode: ui.NewSignal(0), user: ui.NewSignal(""), password: ui.NewSignal(""), password2: ui.NewSignal(""),
+		email: ui.NewSignal(""), resetToken: ui.NewSignal(""), resetSent: ui.NewSignal(false), newPass: ui.NewSignal(""),
+		busy: ui.NewSignal(false), err: ui.NewSignal(""),
 	}
-	bar := c.TitleBar()
-	ui.Column(c).Fill().Children(func() {
-		ui.Box(c).Height(max(bar.Height, 0)).DragWindow()
-		ui.Scroll(c).Grow(1).Children(func() {
-			ui.Column(c).Width(420).Margin(48, ui.Auto, 32).Gap(20).Children(func() {
-				ui.Column(c).Gap(4).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, iconLibrary).FontSize(40).TextColor(t.Accent)
-					ui.Text(c, "Maibooru").FontSize(26).Bold()
-					ui.Text(c, "Your media library on Oxibooru").TextColor(t.TextMuted)
-				})
-				switch cp.step {
-				case stepServers:
-					a.serversStep(c)
-				case stepSignIn:
-					a.signInStep(c)
-				}
-				if cp.err != "" {
-					ui.Row(c).Gap(8).Padding(10, 12).Radius(t.Radius).Background(t.Danger.Alpha(0.12)).Children(func() {
-						ui.Icon(c, iconAlert).TextColor(t.Danger)
-						ui.Text(c, cp.err).Wrap().Grow(1).Selectable()
-					})
-				}
-			})
-		})
-	})
 }
 
-func (a *App) serversStep(c *ui.Context) {
-	t := c.Theme()
+// reset goes back to the list of servers.
+func (cp *connectPage) reset() {
+	cp.step.Set(stepServers)
+	cp.url.Set("")
+	cp.profile = ""
+	cp.endpoint.Set(nil)
+	cp.serverName.Set("")
+	cp.retry.Set(nil)
+	cp.mode.Set(0)
+	cp.user.Set("")
+	cp.password.Set("")
+	cp.password2.Set("")
+	cp.email.Set("")
+	cp.resetToken.Set("")
+	cp.resetSent.Set(false)
+	cp.newPass.Set("")
+	cp.busy.Set(false)
+	cp.err.Set("")
+}
+
+// signInTo asks to sign in to a saved server again.
+func (cp *connectPage) signInTo(p settings.Profile) {
+	cp.reset()
+	cp.step.Set(stepSignIn)
+	cp.url.Set(p.URL)
+	cp.profile = p.ID
+	cp.user.Set(p.User)
+	cp.endpoint.Set(&oxibooru.Endpoint{API: p.API, Site: p.Site})
+	cp.serverName.Set(p.Name)
+}
+
+func (a *App) connectView() {
 	cp := &a.connect
-	if len(a.s.Profiles) > 0 {
-		card(c).Gap(0).Padding(4).Children(func() {
-			for _, p := range a.s.Profiles {
-				row := ui.ButtonBase(c.Key(p.ID)).Row().Gap(12).Padding(10, 12).Radius(t.Radius - 2).AlignItems(ui.Center).Label("Connect to " + cmp.Or(p.Name, p.URL))
-				if row.Hovered() {
-					row.Background(t.SurfaceHover)
+	bar := ui.Current().TitleBar()
+	ui.Show(func() bool { return a.sess.Get() != nil }, func() {
+		ui.Column().Style(fill, centered, s.Gap(12)).Children(func() {
+			ui.Spinner()
+			ui.Text(func() string {
+				sess := a.sess.Get()
+				if sess == nil {
+					return ""
 				}
-				row.Children(func() {
-					ui.Icon(c, iconServer).FontSize(20).TextColor(t.TextMuted)
-					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						ui.Text(c, cmp.Or(p.Name, p.URL)).Bold().SingleLine()
-						who := "Guest"
-						if p.User != "" {
-							who = p.User
+				return "Connecting to " + cmp.Or(sess.profile.Name, sess.profile.URL) + "…"
+			}).Style(muted)
+			ui.Button("Cancel").OnClick(a.switchServer)
+		})
+	}, func() {
+		ui.Column().Style(fill).Children(func() {
+			ui.Box().DragWindow().Style(s.Height(func() float32 { return max(bar.Get().Height, 0) }))
+			ui.ScrollView().Style(grow).Children(func() {
+				ui.Column().Style(s.Width(420), s.Margin(48, s.AutoMargin, 32), s.Gap(20)).Children(func() {
+					ui.Column().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+						ui.Icon(iconLibrary).Style(s.FontSize(40), s.TextColor(s.Palette.Accent))
+						ui.Text("Maibooru").Style(s.FontSize(26), bold)
+						ui.Text("Your media library on Oxibooru").Style(muted)
+					})
+					ui.DynamicOn(cp.step.Get, func(step connectStep) {
+						switch step {
+						case stepServers:
+							a.serversStep()
+						case stepSignIn:
+							a.signInStep()
 						}
-						ui.Text(c, who+" · "+p.URL).FontSize(12).TextColor(t.TextMuted).SingleLine()
 					})
-					rm := ui.Button(c.Key("rm"), "").Label("Forget " + cmp.Or(p.Name, p.URL)).Tooltip("Forget this server").Children(func() {
-						ui.Icon(c, iconClose)
-					})
-					if rm.Clicked() {
-						id := p.ID
-						a.confirm("Forget this server?", "Maibooru forgets "+cmp.Or(p.Name, p.URL)+" and its saved searches. The server keeps everything.", "Forget", func() {
-							_ = a.opts.Secrets.Delete(tokenKey(id))
-							a.s.RemoveProfile(id)
-							a.save()
+					ui.Show(func() bool { return cp.err.Get() != "" }, func() {
+						ui.Row().Style(s.Gap(8), s.Padding(10, 12), s.Radius(radius), s.Background(s.Palette.Danger.Alpha(0.12))).Children(func() {
+							ui.Icon(iconAlert).Style(s.TextColor(s.Palette.Danger))
+							ui.Text(cp.err).Selectable().Style(s.Wrap(true), grow)
 						})
-					}
+					})
 				})
-				if row.Clicked() && !cp.busy {
-					a.resume(p)
-				}
+			})
+		})
+	})
+	a.confirmView()
+}
+
+func (a *App) serversStep() {
+	cp := &a.connect
+	profiles := ui.NewMemoFunc(func() []settings.Profile { return a.conf().Profiles }, slices.Equal)
+	ui.Show(func() bool { return len(profiles.Get()) > 0 }, func() {
+		card().Style(s.Gap(0), s.Padding(4)).Children(func() {
+			ui.For(profiles, func(p settings.Profile) string { return p.ID }, func(p settings.Profile) {
+				name := cmp.Or(p.Name, p.URL)
+				ui.ButtonBase().Label("Connect to "+name).Style(
+					s.Direction(s.Horizontal), s.Gap(12), s.Padding(10, 12), s.Radius(radius-2), s.Align(s.Center),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+				).OnClick(func() {
+					if !cp.busy.Peek() {
+						a.resume(p)
+					}
+				}).Children(func() {
+					ui.Icon(iconServer).Style(s.FontSize(20), muted)
+					ui.Column().Style(grow, s.MinWidth(0)).Children(func() {
+						ui.Text(name).Style(bold, oneLine)
+						who := cmp.Or(p.User, "Guest")
+						ui.Text(who+" · "+p.URL).Style(small, muted, oneLine)
+					})
+					ui.Button("").Label("Forget " + name).Tooltip("Forget this server").OnClick(func() {
+						id := p.ID
+						a.confirm("Forget this server?", "Maibooru forgets "+name+" and its saved searches. The server keeps everything.", "Forget", func() {
+							_ = a.opts.Secrets.Delete(tokenKey(id))
+							a.setting(func(st *settings.Settings) { st.RemoveProfile(id) })
+						})
+					}).Children(func() { ui.Icon(iconClose) })
+				})
+			})
+		})
+	})
+	ui.Show(func() bool { return cp.retry.Get() != nil }, func() {
+		ui.Button("Try again").OnClick(func() {
+			if p := cp.retry.Peek(); p != nil {
+				cp.retry.Set(nil)
+				a.resume(*p)
 			}
 		})
-	}
-	if cp.retry != nil {
-		p := *cp.retry
-		if ui.Button(c, "Try again").Clicked() {
-			cp.retry = nil
-			a.resume(p)
-		}
-	}
-	card(c).Children(func() {
-		ui.Text(c, "Add a server").Bold()
-		in := ui.TextInput(c, &cp.url).Placeholder("https://booru.example.com").Label("Server address").AutoFocus()
-		next := ui.PrimaryButton(c, "Continue").Disabled(cp.busy || strings.TrimSpace(cp.url) == "")
-		if (in.Submitted() || next.Clicked()) && !cp.busy && strings.TrimSpace(cp.url) != "" {
-			a.discover()
-		}
-		if cp.busy {
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Spinner(c)
-				ui.Text(c, "Looking for the server…").TextColor(t.TextMuted)
-			})
-		}
 	})
-	a.confirmView(c)
+	card().Children(func() {
+		ui.Text("Add a server").Style(bold)
+		ok := func() bool { return !cp.busy.Get() && strings.TrimSpace(cp.url.Get()) != "" }
+		next := func() {
+			if ok() {
+				a.discover()
+			}
+		}
+		ui.TextInput(cp.url).Placeholder("https://booru.example.com").OnSubmit(next).Label("Server address").AutoFocus()
+		ui.PrimaryButton("Continue").Disabled(func() bool { return !ok() }).OnClick(next)
+		ui.Show(cp.busy, func() {
+			ui.Row().Style(s.Gap(8)).Children(func() {
+				ui.Spinner()
+				ui.Text("Looking for the server…").Style(muted)
+			})
+		})
+	})
 }
 
 func (a *App) discover() {
 	cp := &a.connect
-	cp.busy, cp.err = true, ""
-	raw := strings.TrimSpace(cp.url)
+	cp.busy.Set(true)
+	cp.err.Set("")
+	raw := strings.TrimSpace(cp.url.Peek())
 	httpClient := a.opts.HTTP
 	go func() {
 		ep, err := oxibooru.Discover(context.Background(), raw, oxibooru.WithHTTPClient(httpClient))
 		a.post(func() {
-			cp.busy = false
+			cp.busy.Set(false)
 			if err != nil {
-				cp.err = err.Error()
+				cp.err.Set(err.Error())
 				return
 			}
-			cp.endpoint, cp.serverName, cp.step, cp.profile = ep, ep.Info.Config.Name, stepSignIn, ""
-			cp.mode = int(modeSignIn)
+			cp.endpoint.Set(ep)
+			cp.serverName.Set(ep.Info.Config.Name)
+			cp.profile = ""
+			cp.mode.Set(int(modeSignIn))
+			cp.step.Set(stepSignIn)
 		})
 	}()
 }
 
-func (a *App) signInStep(c *ui.Context) {
-	t := c.Theme()
+func (a *App) signInStep() {
 	cp := &a.connect
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-		if iconButton(c, iconChevronL, "Back").Tooltip("Other servers").Clicked() {
-			*cp = connectPage{url: cp.url}
-		}
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			ui.Text(c, cmp.Or(cp.serverName, "Oxibooru")).Bold().SingleLine()
-			ui.Text(c, cp.endpoint.Site).FontSize(12).TextColor(t.TextMuted).SingleLine()
+	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+		iconButton(iconChevronL, "Back").Tooltip("Other servers").OnClick(func() {
+			url := cp.url.Peek()
+			cp.reset()
+			cp.url.Set(url)
+		})
+		ui.Column().Style(grow, s.MinWidth(0)).Children(func() {
+			ui.Text(func() string { return cmp.Or(cp.serverName.Get(), "Oxibooru") }).Style(bold, oneLine)
+			ui.Text(func() string {
+				if ep := cp.endpoint.Get(); ep != nil {
+					return ep.Site
+				}
+				return ""
+			}).Style(small, muted, oneLine)
 		})
 	})
-	card(c).Children(func() {
-		ui.Segmented(c, &cp.mode, "Sign in", "Create account", "Reset password").FillWidth()
-		switch authMode(cp.mode) {
-		case modeSignIn:
-			ui.TextInput(c.Key("user"), &cp.user).Placeholder("User name").Label("User name").AutoFocus().Autofill(ui.AutofillUsername)
-			pw := ui.TextInput(c.Key("password"), &cp.password).Placeholder("Password").Label("Password").Password().Autofill(ui.AutofillPassword)
-			ok := cp.user != "" && cp.password != "" && !cp.busy
-			if (ui.PrimaryButton(c, "Sign in").Disabled(!ok).Clicked() || pw.Submitted()) && ok {
-				a.signIn(false)
+	card().Children(func() {
+		ui.Segmented(cp.mode, "Sign in", "Create account", "Reset password").FillEqually()
+		ui.DynamicOn(cp.mode.Get, func(mode int) {
+			switch authMode(mode) {
+			case modeSignIn:
+				ok := func() bool { return cp.user.Get() != "" && cp.password.Get() != "" && !cp.busy.Get() }
+				submit := func() {
+					if ok() {
+						a.signIn(false)
+					}
+				}
+				ui.TextInput(cp.user).Placeholder("User name").Autofill(ui.AutofillUsername).Label("User name").AutoFocus()
+				ui.TextInput(cp.password).Placeholder("Password").Password(true).Autofill(ui.AutofillPassword).OnSubmit(submit).Label("Password")
+				ui.PrimaryButton("Sign in").Disabled(func() bool { return !ok() }).OnClick(submit)
+			case modeRegister:
+				ok := func() bool {
+					return cp.user.Get() != "" && cp.password.Get() != "" && cp.password.Get() == cp.password2.Get() && !cp.busy.Get()
+				}
+				ui.TextInput(cp.user).Placeholder("User name").Label("User name").AutoFocus()
+				ui.TextInput(cp.email).Placeholder("Email (optional)").Label("Email")
+				ui.TextInput(cp.password).Placeholder("Password").Password(true).Autofill(ui.AutofillNewPassword).Label("Password")
+				ui.TextInput(cp.password2).Placeholder("Password again").Password(true).Label("Password again")
+				ui.Show(func() bool { return cp.password2.Get() != "" && cp.password.Get() != cp.password2.Get() }, func() {
+					ui.Text("The passwords differ.").Style(small, s.TextColor(s.Palette.Danger))
+				})
+				ui.Row().Style(s.Gap(4), s.Wrap(true)).Children(func() {
+					ui.Text("Creating an account, you agree to the server's").Style(small, muted)
+					site := ""
+					if ep := cp.endpoint.Peek(); ep != nil {
+						site = ep.Site
+					}
+					ui.Link("Terms of Service", strings.TrimSuffix(site, "/")+"/help/tos").Style(small)
+				})
+				ui.PrimaryButton("Create account").Disabled(func() bool { return !ok() }).OnClick(func() {
+					if ok() {
+						a.signIn(true)
+					}
+				})
+			case modeReset:
+				a.resetView()
 			}
-		case modeRegister:
-			ui.TextInput(c.Key("ruser"), &cp.user).Placeholder("User name").Label("User name").AutoFocus()
-			ui.TextInput(c.Key("remail"), &cp.email).Placeholder("Email (optional)").Label("Email")
-			ui.TextInput(c.Key("rpass"), &cp.password).Placeholder("Password").Label("Password").Password().Autofill(ui.AutofillNewPassword)
-			ui.TextInput(c.Key("rpass2"), &cp.password2).Placeholder("Password again").Label("Password again").Password()
-			ok := cp.user != "" && cp.password != "" && cp.password == cp.password2 && !cp.busy
-			if cp.password2 != "" && cp.password != cp.password2 {
-				ui.Text(c, "The passwords differ.").FontSize(12).TextColor(t.Danger)
-			}
-			ui.Row(c).Gap(4).Wrap().Children(func() {
-				ui.Text(c, "Creating an account, you agree to the server's").FontSize(12).TextColor(t.TextMuted)
-				ui.Link(c, "Terms of Service", strings.TrimSuffix(cp.endpoint.Site, "/")+"/help/tos").FontSize(12)
-			})
-			if ui.PrimaryButton(c, "Create account").Disabled(!ok).Clicked() && ok {
-				a.signIn(true)
-			}
-		case modeReset:
-			a.resetView(c)
-		}
-		if cp.busy {
-			ui.Spinner(c)
-		}
+		})
+		ui.Show(cp.busy, func() { ui.Spinner() })
 	})
-	if ui.Button(c, "Continue as guest").Disabled(cp.busy).Clicked() {
-		p := settings.Profile{ID: cp.profile, Name: cp.serverName, URL: cmp.Or(cp.url, cp.endpoint.Site), API: cp.endpoint.API, Site: cp.endpoint.Site}
-		p.ID = a.s.PutProfile(p)
+	ui.Button("Continue as guest").Disabled(cp.busy).OnClick(func() {
+		ep := cp.endpoint.Peek()
+		if ep == nil {
+			return
+		}
+		p := settings.Profile{ID: cp.profile, Name: cp.serverName.Peek(), URL: cmp.Or(cp.url.Peek(), ep.Site), API: ep.API, Site: ep.Site}
+		a.cfg.Update(func(st *settings.Settings) { p.ID = st.PutProfile(p) })
 		a.save()
 		a.start(p, oxibooru.Credentials{})
-	}
+	})
 }
 
-func (a *App) resetView(c *ui.Context) {
-	t := c.Theme()
+func (a *App) resetView() {
 	cp := &a.connect
-	if cp.newPass != "" {
-		ui.Text(c, "Your new password:").TextColor(t.TextMuted)
-		ui.Text(c, cp.newPass).Bold().Selectable().FontSize(18)
-		ui.Text(c, "Sign in with it, then change it in your account.").FontSize(12).TextColor(t.TextMuted).Wrap()
-		if ui.Button(c, "Copy").Clicked() {
-			c.WriteClipboard(cp.newPass)
-		}
-		return
-	}
-	ui.TextInput(c.Key("who"), &cp.user).Placeholder("User name or email").Label("User name or email").AutoFocus()
-	if !cp.resetSent {
-		ui.Text(c, "The server mails you a link with a token.").FontSize(12).TextColor(t.TextMuted)
-		if ui.PrimaryButton(c, "Send the link").Disabled(cp.user == "" || cp.busy).Clicked() {
-			a.requestReset()
-		}
-		return
-	}
-	ui.Text(c, "Paste the token from the link the server mailed you.").FontSize(12).TextColor(t.TextMuted).Wrap()
-	ui.TextInput(c.Key("token"), &cp.resetToken).Placeholder("Token").Label("Token")
-	if ui.PrimaryButton(c, "Reset password").Disabled(cp.resetToken == "" || cp.busy).Clicked() {
-		a.confirmReset()
-	}
+	ui.Show(func() bool { return cp.newPass.Get() != "" }, func() {
+		ui.Text("Your new password:").Style(muted)
+		ui.Text(cp.newPass).Selectable().Style(bold, s.FontSize(18))
+		ui.Text("Sign in with it, then change it in your account.").Style(small, muted, s.Wrap(true))
+		ui.Button("Copy").OnClick(func() { a.copyText(cp.newPass.Peek()) })
+	}, func() {
+		ui.TextInput(cp.user).Placeholder("User name or email").Label("User name or email").AutoFocus()
+		ui.Show(cp.resetSent, func() {
+			ui.Text("Paste the token from the link the server mailed you.").Style(small, muted, s.Wrap(true))
+			ui.TextInput(cp.resetToken).Placeholder("Token").Label("Token")
+			ui.PrimaryButton("Reset password").Disabled(func() bool { return cp.resetToken.Get() == "" || cp.busy.Get() }).OnClick(a.confirmReset)
+		}, func() {
+			ui.Text("The server mails you a link with a token.").Style(small, muted)
+			ui.PrimaryButton("Send the link").Disabled(func() bool { return cp.user.Get() == "" || cp.busy.Get() }).OnClick(a.requestReset)
+		})
+	})
 }
 
 func (a *App) anonymousClient() (*oxibooru.Client, error) {
-	return oxibooru.New(a.connect.endpoint.API, a.connect.endpoint.Site, oxibooru.WithHTTPClient(a.opts.HTTP))
+	ep := a.connect.endpoint.Peek()
+	if ep == nil {
+		return nil, errNoServer
+	}
+	return oxibooru.New(ep.API, ep.Site, oxibooru.WithHTTPClient(a.opts.HTTP))
 }
 
 func (a *App) requestReset() {
 	cp := &a.connect
 	client, err := a.anonymousClient()
 	if err != nil {
-		cp.err = err.Error()
+		cp.err.Set(err.Error())
 		return
 	}
-	cp.busy, cp.err = true, ""
-	who := strings.TrimSpace(cp.user)
+	cp.busy.Set(true)
+	cp.err.Set("")
+	who := strings.TrimSpace(cp.user.Peek())
 	go func() {
 		err := client.RequestPasswordReset(context.Background(), who)
 		a.post(func() {
-			cp.busy = false
+			cp.busy.Set(false)
 			if err != nil {
-				cp.err = err.Error()
+				cp.err.Set(err.Error())
 				return
 			}
-			cp.resetSent = true
+			cp.resetSent.Set(true)
 		})
 	}()
 }
@@ -576,11 +664,12 @@ func (a *App) confirmReset() {
 	cp := &a.connect
 	client, err := a.anonymousClient()
 	if err != nil {
-		cp.err = err.Error()
+		cp.err.Set(err.Error())
 		return
 	}
-	cp.busy, cp.err = true, ""
-	who, tok := strings.TrimSpace(cp.user), strings.TrimSpace(cp.resetToken)
+	cp.busy.Set(true)
+	cp.err.Set("")
+	who, tok := strings.TrimSpace(cp.user.Peek()), strings.TrimSpace(cp.resetToken.Peek())
 	if i := strings.LastIndex(tok, ":"); i >= 0 {
 		// The link reads password-reset/<name>:<token>.
 		tok = tok[i+1:]
@@ -588,12 +677,12 @@ func (a *App) confirmReset() {
 	go func() {
 		pass, err := client.ConfirmPasswordReset(context.Background(), who, tok)
 		a.post(func() {
-			cp.busy = false
+			cp.busy.Set(false)
 			if err != nil {
-				cp.err = err.Error()
+				cp.err.Set(err.Error())
 				return
 			}
-			cp.newPass = pass
+			cp.newPass.Set(pass)
 		})
 	}()
 }
@@ -604,11 +693,12 @@ func (a *App) signIn(register bool) {
 	cp := &a.connect
 	client, err := a.anonymousClient()
 	if err != nil {
-		cp.err = err.Error()
+		cp.err.Set(err.Error())
 		return
 	}
-	cp.busy, cp.err = true, ""
-	user, pass, email := strings.TrimSpace(cp.user), cp.password, strings.TrimSpace(cp.email)
+	cp.busy.Set(true)
+	cp.err.Set("")
+	user, pass, email := strings.TrimSpace(cp.user.Peek()), cp.password.Peek(), strings.TrimSpace(cp.email.Peek())
 	go func() {
 		ctx := context.Background()
 		var err error
@@ -629,22 +719,24 @@ func (a *App) signIn(register bool) {
 			}
 		}
 		a.post(func() {
-			cp.busy = false
+			cp.busy.Set(false)
 			if err != nil {
 				if oxibooru.StatusOf(err) == http.StatusUnauthorized {
-					cp.err = "The user name or the password is wrong."
+					cp.err.Set("The user name or the password is wrong.")
 				} else {
-					cp.err = err.Error()
+					cp.err.Set(err.Error())
 				}
 				return
 			}
-			p := settings.Profile{ID: cp.profile, Name: cp.serverName, URL: cmp.Or(cp.url, cp.endpoint.Site), API: cp.endpoint.API, Site: cp.endpoint.Site, User: user}
-			p.ID = a.s.PutProfile(p)
+			ep := cp.endpoint.Peek()
+			p := settings.Profile{ID: cp.profile, Name: cp.serverName.Peek(), URL: cmp.Or(cp.url.Peek(), ep.Site), API: ep.API, Site: ep.Site, User: user}
+			a.cfg.Update(func(st *settings.Settings) { p.ID = st.PutProfile(p) })
 			a.save()
 			if err := a.opts.Secrets.Set(tokenKey(p.ID), []byte(tok.Token)); err != nil {
 				a.toast("The system keeps no secrets here: you will sign in again next time.")
 			}
-			cp.password, cp.password2 = "", ""
+			cp.password.Set("")
+			cp.password2.Set("")
 			a.start(p, oxibooru.Credentials{User: user, Token: tok.Token})
 		})
 	}()
@@ -660,7 +752,7 @@ func tokenNote() string {
 }
 
 // card is a panel of the surface color.
-func card(c *ui.Context) ui.Element {
-	t := c.Theme()
-	return ui.Column(c).Gap(12).Padding(16).Radius(t.Radius+4).Background(t.Surface).Border(1, t.Border)
+func card() ui.Element {
+	return ui.Column().Style(s.Gap(12), s.Padding(16), s.Radius(radius+4), s.Background(s.Palette.Surface),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border))
 }

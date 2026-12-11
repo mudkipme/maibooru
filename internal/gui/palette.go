@@ -3,12 +3,13 @@ package gui
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
 )
@@ -16,15 +17,19 @@ import (
 // palette goes to a pool, a saved search or a tag by a fuzzy search of
 // their names.
 type palette struct {
-	open   bool
-	query  string
-	shown  string
-	cursor int
-	moved  bool
-	asked  string
-	typed  time.Time
-	pools  []oxibooru.Pool
-	tags   []oxibooru.MicroTag
+	open   *ui.Signal[bool]
+	query  *ui.Signal[string]
+	cursor *ui.Signal[int]
+	asked  *ui.Signal[string]
+	pools  *ui.Signal[[]oxibooru.Pool]
+	tags   *ui.Signal[[]oxibooru.MicroTag]
+}
+
+func newPalette() *palette {
+	return &palette{
+		open: ui.NewSignal(false), query: ui.NewSignal(""), cursor: ui.NewSignal(0), asked: ui.NewSignal(""),
+		pools: ui.NewSignalFunc[[]oxibooru.Pool](nil, nil), tags: ui.NewSignalFunc[[]oxibooru.MicroTag](nil, nil),
+	}
 }
 
 type paletteItem struct {
@@ -36,7 +41,7 @@ type paletteItem struct {
 	score int
 	count int
 	icon  *ui.SVG
-	color ui.Color
+	color s.Color
 	url   string
 }
 
@@ -46,28 +51,24 @@ type paletteGroup struct {
 }
 
 func (a *App) openPalette() {
-	a.pal = palette{open: true}
+	p := a.pal
+	p.query.Set("")
+	p.cursor.Set(0)
+	p.asked.Set("")
+	p.pools.Set(nil)
+	p.tags.Set(nil)
+	p.open.Set(true)
 }
 
-// paletteFind looks the pools and tags up on the server once the user pauses
-// typing: those starting with the query, and those having its letters in
-// order, which the palette then ranks.
-func (a *App) paletteFind(c *ui.Context, changed bool) {
-	p := &a.pal
-	if changed {
-		p.typed = c.Now()
-	}
-	term := strings.Join(strings.Fields(p.query), "")
-	if term == p.asked {
-		return
-	}
-	if wait := typingPause - c.Now().Sub(p.typed); wait > 0 {
-		c.After(wait)
-		return
-	}
-	p.asked = term
+// paletteFind looks the pools and tags up on the server: those starting
+// with term, and those having its letters in order, which the palette then
+// ranks.
+func (a *App) paletteFind(term string) {
+	p := a.pal
+	p.asked.Set(term)
 	if term == "" {
-		p.pools, p.tags = nil, nil
+		p.pools.Set(nil)
+		p.tags.Set(nil)
 		return
 	}
 	var fuzzy strings.Builder
@@ -92,8 +93,8 @@ func (a *App) paletteFind(c *ui.Context, changed bool) {
 		}
 		return out, nil
 	}, func(tags []oxibooru.MicroTag, err error) {
-		if err == nil && p.asked == term {
-			p.tags = tags
+		if err == nil && p.asked.Peek() == term {
+			p.tags.Set(tags)
 		}
 	})
 	async(a, func(ctx context.Context, cl *oxibooru.Client) ([]oxibooru.Pool, error) {
@@ -111,21 +112,24 @@ func (a *App) paletteFind(c *ui.Context, changed bool) {
 		}
 		return out, nil
 	}, func(pools []oxibooru.Pool, err error) {
-		if err == nil && p.asked == term {
-			p.pools = pools
+		if err == nil && p.asked.Peek() == term {
+			p.pools.Set(pools)
 		}
 	})
 }
 
+// paletteTerm is the query as the palette looks it up.
+func paletteTerm(q string) string { return strings.Join(strings.Fields(q), "") }
+
 // paletteGroups returns what the palette finds for its query, best first:
 // with none, the saved searches and the tags used last.
-func (a *App) paletteGroups(t *ui.Theme) []paletteGroup {
-	p := &a.pal
-	s := a.sess
-	q := strings.Join(strings.Fields(p.query), "")
+func (a *App) paletteGroups() []paletteGroup {
+	p := a.pal
+	sess := a.session()
+	q := paletteTerm(p.query.Get())
 	var saved, pools, tags []paletteItem
-	for _, ss := range a.s.Saved[s.profile.ID] {
-		it := paletteItem{name: ss.Name, count: -1, icon: searchIcon(ss.Icon), color: t.Accent, url: postsURL(ss.Query)}
+	for _, ss := range a.savedList() {
+		it := paletteItem{name: ss.Name, count: -1, icon: searchIcon(ss.Icon), color: s.Palette.Accent, url: postsURL(ss.Query)}
 		if col, ok := searchColor(ss.Color); ok {
 			it.color = col
 		}
@@ -148,20 +152,20 @@ func (a *App) paletteGroups(t *ui.Theme) []paletteGroup {
 		}
 		return it.score > 0
 	}
-	for _, tg := range p.tags {
-		it := paletteItem{name: tg.Name(), count: tg.Usages, icon: iconTag, color: s.tagColor(tg.Category, t), url: postsURL(tagQuery(tg.Name()))}
+	for _, tg := range p.tags.Get() {
+		it := paletteItem{name: tg.Name(), count: tg.Usages, icon: iconTag, color: sess.tagColor(tg.Category), url: postsURL(tagQuery(tg.Name()))}
 		if match(&it, tg.Names) {
 			tags = append(tags, it)
 		}
 	}
 	for _, name := range a.recentTags() {
-		it := paletteItem{name: name, count: -1, icon: iconTag, color: s.tagColor(a.knownTags[name], t), url: postsURL(tagQuery(name))}
+		it := paletteItem{name: name, count: -1, icon: iconTag, color: sess.tagColor(a.knownTags[name]), url: postsURL(tagQuery(name))}
 		if !slices.ContainsFunc(tags, func(o paletteItem) bool { return o.name == name }) && match(&it, []string{name}) {
 			tags = append(tags, it)
 		}
 	}
-	for _, pl := range p.pools {
-		it := paletteItem{name: pl.Name(), count: pl.PostCount, icon: iconLayers, color: a.poolColor(pl.Category, t), url: "/pool/" + strconv.FormatInt(pl.ID, 10)}
+	for _, pl := range p.pools.Get() {
+		it := paletteItem{name: pl.Name(), count: pl.PostCount, icon: iconLayers, color: a.poolColor(pl.Category), url: "/pool/" + strconv.FormatInt(pl.ID, 10)}
 		if match(&it, pl.Names) {
 			pools = append(pools, it)
 		}
@@ -181,111 +185,135 @@ func (a *App) paletteGroups(t *ui.Theme) []paletteGroup {
 	return groups
 }
 
-func (a *App) paletteView(c *ui.Context) {
-	p := &a.pal
-	if !p.open {
-		return
-	}
-	t := c.Theme()
-	ui.Modal(c, &p.open, func() {
-		ui.Column(c).Gap(8).Width(520).Children(func() {
-			in := ui.SearchField(c.Key("find"), &p.query).Placeholder("Go to a pool, saved search or tag").Label("Go to").AutoFocus()
-			a.paletteFind(c, in.Changed())
-			if p.query != p.shown {
-				p.shown, p.cursor = p.query, 0
-			}
-			groups := a.paletteGroups(t)
+// paletteRow is a row of the palette: a group's title, or an item at index.
+type paletteRow struct {
+	title string
+	item  paletteItem
+	index int
+}
+
+func (a *App) paletteView() {
+	p := a.pal
+	ui.Dialog(p.open, func(ui.Element) {
+		groups := ui.NewMemoFunc(a.paletteGroups, nil)
+		items := ui.NewMemoFunc(func() []paletteItem {
 			var items []paletteItem
-			for _, g := range groups {
+			for _, g := range groups.Get() {
 				items = append(items, g.items...)
 			}
-			switch {
-			case c.Shortcut(0, ui.KeyDown):
-				p.cursor, p.moved = p.cursor+1, true
-			case c.Shortcut(0, ui.KeyUp):
-				p.cursor, p.moved = p.cursor-1, true
-			}
-			p.cursor = max(0, min(p.cursor, len(items)-1))
-			if in.Submitted() && len(items) > 0 {
-				a.paletteGo(items[p.cursor])
-				return
-			}
-			if len(items) == 0 {
-				if q := strings.TrimSpace(p.query); q != "" && p.asked == strings.Join(strings.Fields(q), "") {
-					ui.Text(c, "Nothing has this name").FontSize(12).TextColor(t.TextMuted).Padding(8)
-				}
-				return
-			}
+			return items
+		}, nil)
+		rows := ui.NewMemoFunc(func() []paletteRow {
+			var rows []paletteRow
 			i := 0
-			ui.Scroll(c).MaxHeight(440).Children(func() {
-				ui.Column(c).Gap(2).Children(func() {
-					for _, g := range groups {
-						title := g.title
-						if title == "Tags" && strings.TrimSpace(p.query) == "" {
-							title = "Recent Tags"
-						}
-						ui.Text(c, title).FontSize(11).FontWeight(600).TextColor(t.TextMuted).Padding(6, 10, 2)
-						for _, it := range g.items {
-							a.paletteRow(c.Key(i), it, i == p.cursor)
-							i++
-						}
-					}
+			for _, g := range groups.Get() {
+				title := g.title
+				if title == "Tags" && strings.TrimSpace(p.query.Get()) == "" {
+					title = "Recent Tags"
+				}
+				rows = append(rows, paletteRow{title: title})
+				for _, it := range g.items {
+					rows = append(rows, paletteRow{item: it, index: i})
+					i++
+				}
+			}
+			return rows
+		}, nil)
+		cancel := func() {}
+		ui.Watch(func() string { return paletteTerm(p.query.Get()) }, func(term, _ string) {
+			p.cursor.Set(0)
+			cancel()
+			cancel = ui.Current().After(typingPause, func() { a.paletteFind(term) })
+		})
+		ui.OnCleanup(func() { cancel() })
+		move := func(by int) {
+			p.cursor.Set(max(0, min(p.cursor.Peek()+by, len(items.Peek())-1)))
+		}
+		ui.Column().Style(s.Gap(8), s.Width(520)).Children(func() {
+			in := ui.TextInput(p.query).Search().Placeholder("Go to a pool, saved search or tag").OnSubmit(func() {
+				if its := items.Peek(); len(its) > 0 {
+					a.paletteGo(its[min(p.cursor.Peek(), len(its)-1)])
+				}
+			}).Label("Go to").AutoFocus()
+			in.OnShortcut(0, ui.KeyDown, func() { move(1) })
+			in.OnShortcut(0, ui.KeyUp, func() { move(-1) })
+			ui.Show(func() bool { return len(items.Get()) == 0 }, func() {
+				ui.Show(func() bool {
+					q := strings.TrimSpace(p.query.Get())
+					return q != "" && p.asked.Get() == paletteTerm(q)
+				}, func() {
+					ui.Text("Nothing has this name").Style(small, muted, s.Padding(8))
+				})
+			}, func() {
+				ui.ScrollView().Style(s.MaxHeight(440)).Children(func() {
+					ui.Column().Style(s.Gap(2)).Children(func() {
+						ui.For(rows, func(r paletteRow) string {
+							if r.title != "" {
+								return "#" + r.title
+							}
+							return fmt.Sprintf("%s|%s|%v|%d|%d", r.item.url, r.item.alias, r.item.hits, r.item.count, r.index)
+						}, func(r paletteRow) {
+							if r.title != "" {
+								ui.Text(r.title).Style(s.FontSize(11), s.FontWeight(600), muted, s.Padding(6, 10, 2))
+								return
+							}
+							a.paletteItemRow(r)
+						})
+					})
 				})
 			})
 		})
 	})
 }
 
-func (a *App) paletteRow(c *ui.Context, it paletteItem, current bool) {
-	t := c.Theme()
-	p := &a.pal
-	row := ui.ButtonBase(c).Row().Padding(6, 10).Gap(10).Radius(t.Radius).AlignItems(ui.Center).Label(it.name)
-	switch {
-	case current:
-		row.Background(t.Accent.Alpha(0.16))
-		if p.moved {
-			row.ScrollIntoView()
-			p.moved = false
-		}
-	case row.Hovered():
-		row.Background(t.SurfaceHover)
-	}
-	row.Children(func() {
-		ui.Icon(c, it.icon).TextColor(it.color)
-		if it.alias == "" {
-			ui.RichText(c, highlight(it.name, it.hits)...).SingleLine().Shrink(1).MinWidth(0)
-		} else {
-			ui.Text(c, it.name).SingleLine().Shrink(1).MinWidth(0)
-			ui.RichText(c, highlight(it.alias, it.hits)...).FontSize(12).TextColor(t.TextMuted).SingleLine().Shrink(1).MinWidth(0)
-		}
-		ui.Spacer(c)
-		if it.count >= 0 {
-			ui.Text(c, formatCount(it.count)).FontSize(12).FontFeatures("tnum").TextColor(t.TextMuted).SingleLine()
+func (a *App) paletteItemRow(r paletteRow) {
+	p := a.pal
+	it := r.item
+	current := func() bool { return p.cursor.Get() == r.index }
+	row := ui.ButtonBase().Label(it.name).Style(s.Direction(s.Horizontal), s.Padding(6, 10), s.Gap(10), s.Radius(radius), s.Align(s.Center),
+		s.Hover(s.Background(s.Palette.SurfaceHover)), s.When(current, s.Background(s.Palette.Accent.Alpha(0.16)))).
+		OnClick(func() { a.paletteGo(it) })
+	ui.Watch(current, func(on, _ bool) {
+		if on {
+			row.ScrollIntoView(ui.ScrollIntoViewOptions{})
 		}
 	})
-	if row.Clicked() {
-		a.paletteGo(it)
-	}
+	row.Children(func() {
+		ui.Icon(it.icon).Style(s.TextColor(it.color))
+		if it.alias == "" {
+			ui.Spans(highlight(it.name, it.hits)).Style(oneLine, s.Shrink(1), s.MinWidth(0))
+		} else {
+			ui.Text(it.name).Style(oneLine, s.Shrink(1), s.MinWidth(0))
+			ui.Spans(highlight(it.alias, it.hits)).Style(small, muted, oneLine, s.Shrink(1), s.MinWidth(0))
+		}
+		ui.Spacer()
+		if it.count >= 0 {
+			ui.Text(formatCount(it.count)).Style(small, tnum, muted, oneLine)
+		}
+	})
 }
 
 func (a *App) paletteGo(it paletteItem) {
-	a.pal.open = false
+	a.pal.open.Set(false)
 	a.router.Push(it.url)
 }
 
 // highlight makes spans of a name, bold at the runes hit.
 func highlight(name string, hits []int) []ui.Span {
 	var spans []ui.Span
+	var weights []bool
 	i := 0
 	for _, r := range name {
-		bold := 400
-		if slices.Contains(hits, i) {
-			bold = 700
-		}
-		if n := len(spans); n > 0 && spans[n-1].Weight == bold {
+		hit := slices.Contains(hits, i)
+		if n := len(spans); n > 0 && weights[n-1] == hit {
 			spans[n-1].Text += string(r)
 		} else {
-			spans = append(spans, ui.Span{Text: string(r), Weight: bold})
+			sp := ui.Span{Text: string(r)}
+			if hit {
+				sp.Style = s.Of(bold)
+			}
+			spans = append(spans, sp)
+			weights = append(weights, hit)
 		}
 		i++
 	}

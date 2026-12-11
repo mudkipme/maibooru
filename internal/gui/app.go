@@ -14,12 +14,18 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/mudkipme/maibooru/internal/cache"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
 	"github.com/mudkipme/maibooru/internal/settings"
 	"github.com/mudkipme/maibooru/internal/touchid"
+
+	// Oxibooru keeps WebP and BMP pictures, which native UI decodes through
+	// the image package's formats.
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
 )
 
 // Secrets keeps the users' tokens, as the system's credential store does.
@@ -55,8 +61,7 @@ type Options struct {
 	Secrets  Secrets
 	Cache    *cache.Cache
 	Desktop  Desktop
-	// Post runs a function on the main thread, then builds a frame: the
-	// window's Update.
+	// Post runs a function on the main thread, as the window's Update.
 	Post func(func())
 	// HTTP sends the app's requests, http.DefaultClient's transport when
 	// nil.
@@ -74,51 +79,50 @@ type Options struct {
 // App is the state of the window.
 type App struct {
 	opts   Options
-	s      *settings.Settings
+	cfg    *ui.Store[settings.Settings]
 	router *ui.Router
 
-	sess    *session
+	sess    *ui.Signal[*session]
 	connect connectPage
 
+	ctx        *ui.Context
 	pending    []ui.Toast
 	mediaPage  MediaPage
 	autoResume *settings.Profile
-	spoilers   map[string]bool
+	spoilers   *ui.Set[string]
 	feeds      []*feed
-	insp       inspector
-	viewer     viewer
-	up         uploads
-	tags       tagsPage
-	cats       categoriesPage
-	pools      poolsPage
-	users      usersPage
-	account    accountPage
-	history    historyPage
-	comms      commentsPage
+	insp       *inspector
+	viewer     *viewer
+	up         *uploads
+	tags       *tagsPage
+	cats       *categoriesPage
+	pools      *poolsPage
+	users      *usersPage
+	account    *accountPage
+	history    *historyPage
+	comms      *commentsPage
 	prefs      settingsPage
 	help       helpPage
-	home       homePage
+	home       *homePage
 	lock       lockState
 	pinSetup   pinSetup
 
-	searchText    string
-	searchFocus   ui.Handle
-	searchTags    completer
-	lastQuery     string
-	queryShown    bool
-	savedOpen     bool
+	searchText    *ui.Signal[string]
+	searchInput   *ui.TextInputElement
+	searchTags    *completer
+	savedOpen     *ui.Signal[bool]
 	waiting       []string // files and links opened before the session was ready
-	active        bool     // the window has the keyboard
-	draggingOut   bool     // posts are being dragged out of the window
-	clipboard     string
-	saveAt        time.Time
+	draggingOut   *ui.Signal[bool]
+	saveCancel    func()
 	knownTags     map[string]string
 	confirmDelete confirmation
-	saveSearch    searchEditor
-	sideFocus     ui.Handle
-	pal           palette
-	shortcutsOpen bool
-	searchHelp    bool
+	saveSearch    *searchEditor
+	pal           *palette
+	shortcutsOpen *ui.Signal[bool]
+	searchHelp    *ui.Signal[bool]
+	poolPicker    *poolPicker
+	merge         *mergeDialog
+	similar       *similarDialog
 
 	touchIDAvailable bool
 }
@@ -131,33 +135,135 @@ func New(o Options) *App {
 	if o.Post == nil {
 		o.Post = func(fn func()) { fn() }
 	}
-	a := &App{opts: o, s: o.Settings, router: ui.NewRouter("/"), knownTags: map[string]string{}, savedOpen: true}
-	a.router.Transition = ui.TransitionNone
-	a.up.app = a
+	if o.Settings == nil {
+		o.Settings = &settings.Settings{}
+	}
+	o.Settings.Defaults()
+	a := &App{
+		opts:          o,
+		cfg:           ui.NewStore(*o.Settings),
+		router:        newRouter("/"),
+		sess:          ui.NewSignal[*session](nil),
+		connect:       newConnectPage(),
+		spoilers:      ui.NewSet[string](),
+		knownTags:     map[string]string{},
+		searchText:    ui.NewSignal(""),
+		savedOpen:     ui.NewSignal(true),
+		draggingOut:   ui.NewSignal(false),
+		shortcutsOpen: ui.NewSignal(false),
+		searchHelp:    ui.NewSignal(false),
+		confirmDelete: newConfirmation(),
+		lock:          newLockState(),
+		pinSetup:      newPinSetup(),
+		prefs:         newSettingsPage(),
+		help:          newHelpPage(),
+	}
+	a.searchTags = newCompleter()
+	a.saveSearch = newSearchEditor()
+	a.pal = newPalette()
+	a.poolPicker = newPoolPicker()
+	a.merge = newMergeDialog()
+	a.similar = newSimilarDialog()
+	a.resetPages()
+	a.up = newUploads(a, "")
 	netimage.SetClient(o.HTTP)
-	if p, ok := a.s.Profile(a.s.Active); ok {
-		a.autoResume = p
+	if p, ok := o.Settings.Profile(o.Settings.Active); ok {
+		cp := *p
+		a.autoResume = &cp
 	}
 	a.touchIDAvailable = o.TouchID != nil && o.TouchID.Available()
-	if a.s.PINHash != "" {
-		a.lock = lockState{locked: true, touchID: a.s.TouchID && a.touchIDAvailable}
+	if o.Settings.PINHash != "" {
+		a.lock.reset(true, o.Settings.TouchID && a.touchIDAvailable)
 	}
 	return a
 }
 
+func newRouter(path string) *ui.Router {
+	r := ui.NewRouter(path)
+	r.Transition = ui.PageNone
+	return r
+}
+
+// resetPages empties the pages of the server's data, for another session.
+func (a *App) resetPages() {
+	a.feeds = nil
+	a.insp = newInspector()
+	a.viewer = newViewer()
+	a.tags = newTagsPage()
+	a.cats = newCategoriesPage()
+	a.pools = newPoolsPage()
+	a.users = newUsersPage()
+	a.account = nil
+	a.history = newHistoryPage()
+	a.comms = newCommentsPage()
+	a.home = newHomePage()
+}
+
+// conf returns the settings, followed by the binding that reads them.
+func (a *App) conf() settings.Settings { return a.cfg.Get() }
+
+// setting changes the settings, and saves them.
+func (a *App) setting(fn func(s *settings.Settings)) {
+	a.cfg.Update(fn)
+	a.save()
+}
+
 // save writes the settings.
 func (a *App) save() {
-	if err := a.opts.Store.Save(a.s); err != nil {
+	if a.opts.Store == nil {
+		return
+	}
+	v := a.cfg.Peek()
+	if err := a.opts.Store.Save(&v); err != nil {
 		slog.Error("saving the settings", "err", err)
 	}
+}
+
+// saveLater saves the settings once they stop changing for a moment, as a
+// slider drags.
+func (a *App) saveLater() {
+	if a.saveCancel != nil {
+		a.saveCancel()
+	}
+	if a.ctx == nil {
+		a.save()
+		return
+	}
+	a.saveCancel = a.ctx.After(time.Second, func() {
+		a.saveCancel = nil
+		a.save()
+	})
+}
+
+// session returns the session, nil for none.
+func (a *App) session() *session { return a.sess.Peek() }
+
+// ready reports whether a session is ready and the app unlocked.
+func (a *App) ready() bool {
+	sess := a.session()
+	return sess != nil && sess.ready.Peek() && !a.lock.locked.Peek()
 }
 
 // post runs fn on the main thread.
 func (a *App) post(fn func()) { a.opts.Post(fn) }
 
 // toast shows a message at the bottom of the window.
-func (a *App) toast(msg string) {
-	a.pending = append(a.pending, ui.Toast{Title: msg})
+func (a *App) toast(msg string) { a.addToast(ui.Toast{Title: msg}) }
+
+func (a *App) addToast(t ui.Toast) {
+	if a.ctx == nil {
+		a.pending = append(a.pending, t)
+		return
+	}
+	a.ctx.AddToast(t)
+}
+
+// copyText puts text on the clipboard.
+func (a *App) copyText(text string) {
+	if a.ctx != nil {
+		a.ctx.WriteClipboard(text)
+	}
+	a.toast("Copied")
 }
 
 // fail shows what went wrong.
@@ -170,20 +276,20 @@ func (a *App) fail(err error) {
 		msg = "Someone else changed this meanwhile. Reload and try again."
 	}
 	slog.Warn("request failed", "err", err)
-	a.pending = append(a.pending, ui.Toast{Title: msg, Type: "error", Timeout: 8 * time.Second})
+	a.addToast(ui.Toast{Title: msg, Type: "error", Timeout: 8 * time.Second})
 }
 
 // async runs work on a goroutine with the session's client, then done on the
 // main thread, unless the session ended meanwhile.
 func async[T any](a *App, work func(ctx context.Context, c *oxibooru.Client) (T, error), done func(T, error)) {
-	s := a.sess
-	if s == nil {
+	sess := a.session()
+	if sess == nil {
 		return
 	}
 	go func() {
-		v, err := work(s.ctx, s.client)
+		v, err := work(sess.ctx, sess.client)
 		a.post(func() {
-			if a.sess != s {
+			if a.session() != sess {
 				return
 			}
 			done(v, err)
@@ -207,38 +313,42 @@ func (a *App) do(work func(ctx context.Context, c *oxibooru.Client) error, done 
 	})
 }
 
-// View builds the window.
-func (a *App) View(c *ui.Context) {
-	switch a.s.Theme {
-	case settings.ThemeLight:
-		c.SetTheme(ui.LightTheme().WithPreferences(c.Preferences()))
-	case settings.ThemeDark:
-		c.SetTheme(ui.DarkTheme().WithPreferences(c.Preferences()))
-	}
+// View makes the window.
+func (a *App) View() {
+	c := ui.Current()
+	a.ctx = c
 	c.SetMenuPresentation(ui.PopoverMenus)
-	a.active = c.WindowActive()
-	if a.lock.locked {
-		a.flushSave(c)
+	ui.Watch(func() settings.Theme { return a.conf().Theme }, func(th, _ settings.Theme) {
+		switch th {
+		case settings.ThemeLight:
+			c.SetTheme(ui.LightTheme().WithPreferences(c.Preferences()))
+		case settings.ThemeDark:
+			c.SetTheme(ui.DarkTheme().WithPreferences(c.Preferences()))
+		default:
+			c.SetTheme(nil)
+		}
+	})
+	c.Post(func() {
+		for _, t := range a.pending {
+			c.AddToast(t)
+		}
+		a.pending = nil
 		a.resumeLast()
-		a.lockView(c)
-		return
-	}
-	for _, t := range a.pending {
-		c.AddToast(t)
-	}
-	a.pending = a.pending[:0]
-	if a.clipboard != "" {
-		c.WriteClipboard(a.clipboard)
-		a.clipboard = ""
-	}
-	a.flushSave(c)
-	a.resumeLast()
-
-	if a.sess == nil || !a.sess.ready {
-		a.connectView(c)
-		return
-	}
-	a.mainView(c)
+	})
+	ui.Show(a.lock.locked, a.lockView, func() {
+		ui.DynamicOn(func() *session {
+			if sess := a.sess.Get(); sess != nil && sess.ready.Get() {
+				return sess
+			}
+			return nil
+		}, func(sess *session) {
+			if sess == nil {
+				a.connectView()
+				return
+			}
+			a.mainView(sess)
+		})
+	})
 }
 
 // resumeLast connects to the server used last, once.
@@ -251,30 +361,56 @@ func (a *App) resumeLast() {
 
 // confirmation is an alert asking before something that can't be undone.
 type confirmation struct {
-	open    bool
-	title   string
-	message string
-	button  string
+	open    *ui.Signal[bool]
+	title   *ui.Signal[string]
+	message *ui.Signal[string]
+	button  *ui.Signal[string]
 	run     func()
 }
 
-func (a *App) confirm(title, message, button string, run func()) {
-	a.confirmDelete = confirmation{open: true, title: title, message: message, button: button, run: run}
+func newConfirmation() confirmation {
+	return confirmation{open: ui.NewSignal(false), title: ui.NewSignal(""), message: ui.NewSignal(""), button: ui.NewSignal("")}
 }
 
-func (a *App) confirmView(c *ui.Context) {
+func (a *App) confirm(title, message, button string, run func()) {
 	d := &a.confirmDelete
-	if !d.open {
-		return
-	}
-	switch ui.AlertDialog(c, &d.open, d.title, d.message, "Cancel", d.button) {
-	case 1:
-		d.open = false
-		if d.run != nil {
-			d.run()
-		}
-	}
+	d.title.Set(title)
+	d.message.Set(message)
+	d.button.Set(button)
+	d.run = run
+	d.open.Set(true)
 }
+
+func (a *App) confirmView() {
+	d := &a.confirmDelete
+	ui.DynamicOn(d.button.Get, func(button string) {
+		ui.AlertDialog(d.open, d.title, d.message,
+			ui.AlertButton{Label: "Cancel"},
+			ui.AlertButton{Label: button, OnClick: func() {
+				if run := d.run; run != nil {
+					d.run = nil
+					run()
+				}
+			}})
+	})
+}
+
+// radius rounds the corners of the app's own controls, as the theme's.
+const radius = 6
+
+var (
+	muted     = s.TextColor(s.Palette.TextMuted)
+	small     = s.FontSize(12)
+	bold      = s.FontWeight(s.Bold)
+	fill      = s.Of(s.Width(s.Fill), s.Height(s.Fill))
+	centered  = s.Of(s.Align(s.Center), s.Justify(s.Center))
+	tnum      = s.FontFeatures("tnum")
+	overlay   = s.Of(s.Position(s.Absolute), s.Insets(0))
+	noShrink  = s.NoShrink(true)
+	oneLine   = s.SingleLine(true)
+	grow      = s.Grow(1)
+	topBorder = s.Of(s.BorderWidth(s.Pad(1, 0, 0, 0)), s.BorderColor(s.Palette.Border))
+)
 
 func itoa(i int) string { return strconv.Itoa(i) }
 

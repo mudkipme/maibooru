@@ -41,6 +41,18 @@ type fakeServer struct {
 	pools   []oxibooru.Pool
 }
 
+func (fs *fakeServer) updated() []map[string]any {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return slices.Clone(fs.updates)
+}
+
+func (fs *fakeServer) made() []map[string]any {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return slices.Clone(fs.created)
+}
+
 func newFakeServer(t *testing.T, n int) *fakeServer {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
@@ -190,18 +202,41 @@ func signedIn(t *testing.T, fs *fakeServer) *harness {
 func signIn(t *testing.T, h *harness, fs *fakeServer) {
 	t.Helper()
 	a := h.app
-	a.connect.url = fs.URL
+	cp := &a.connect
+	cp.url.Set(fs.URL)
 	a.discover()
-	h.until("the server", func() bool { return a.connect.step == stepSignIn || a.connect.err != "" })
-	if a.connect.err != "" {
-		t.Fatal(a.connect.err)
+	h.until("the server", func() bool { return cp.step.Peek() == stepSignIn || cp.err.Peek() != "" })
+	if err := cp.err.Peek(); err != "" {
+		t.Fatal(err)
 	}
-	a.connect.user, a.connect.password = "ada", "secret"
+	cp.user.Set("ada")
+	cp.password.Set("secret")
 	a.signIn(false)
-	h.until("signing in", func() bool { return (a.sess != nil && a.sess.ready) || a.connect.err != "" })
-	if a.connect.err != "" {
-		t.Fatal(a.connect.err)
+	h.until("signing in", func() bool {
+		sess := a.session()
+		return (sess != nil && sess.ready.Peek()) || cp.err.Peek() != ""
+	})
+	if err := cp.err.Peek(); err != "" {
+		t.Fatal(err)
 	}
+}
+
+// choose chooses a menu's item: the system's, or one drawn in the window.
+func (h *harness) choose(label string) error {
+	if err := h.tt.ChooseMenuItem(label); err == nil {
+		return nil
+	}
+	return h.tt.Click(label)
+}
+
+// center returns the middle of what label names.
+func (h *harness) center(label string) ui.Point {
+	h.t.Helper()
+	r, ok := h.tt.Find(label)
+	if !ok {
+		h.t.Fatalf("no %s", label)
+	}
+	return ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}
 }
 
 func TestFilesOpenedAtLaunchWaitForTheServer(t *testing.T) {
@@ -211,8 +246,9 @@ func TestFilesOpenedAtLaunchWaitForTheServer(t *testing.T) {
 	os.WriteFile(file, fs.thumb, 0o600)
 	h.app.Upload(file)
 	signIn(t, h, fs)
-	if h.app.router.Path() != "/uploads" || len(h.app.up.items) != 1 || h.app.up.items[0].path != file {
-		t.Errorf("page %s, %d uploads", h.app.router.Path(), len(h.app.up.items))
+	items := h.app.up.items.Peek()
+	if h.app.router.Path() != "/uploads" || len(items) != 1 || items[0].path != file {
+		t.Errorf("page %s, %d uploads", h.app.router.Path(), len(items))
 	}
 }
 
@@ -220,10 +256,11 @@ func TestSignInKeepsATokenAndAProfile(t *testing.T) {
 	fs := newFakeServer(t, 3)
 	h := signedIn(t, fs)
 	a := h.app
-	if got := a.sess.client.Credentials(); got.Token != "tok-ada" || got.Password != "" {
+	if got := a.session().client.Credentials(); got.Token != "tok-ada" || got.Password != "" {
 		t.Errorf("credentials %+v", got)
 	}
-	p, ok := a.s.Profile(a.s.Active)
+	st := a.cfg.Peek()
+	p, ok := st.Profile(st.Active)
 	if !ok || p.User != "ada" || p.Name != "Fake" || p.API != fs.URL+"/api/" {
 		t.Errorf("profile %+v", p)
 	}
@@ -233,12 +270,12 @@ func TestSignInKeepsATokenAndAProfile(t *testing.T) {
 	}
 
 	// Another start resumes with the token, without asking.
-	h2 := newHarness(t, a.s)
+	h2 := newHarness(t, &st)
 	h2.app.opts.Secrets.Set(tokenKey(p.ID), tok)
 	h2.app.resume(*p)
-	h2.until("resuming", func() bool { return h2.app.sess != nil && h2.app.sess.ready })
-	if h2.app.sess.user == nil || h2.app.sess.user.Name != "ada" {
-		t.Errorf("resumed as %+v", h2.app.sess.user)
+	h2.until("resuming", func() bool { return h2.app.ready() })
+	if u := h2.app.session().me(); u == nil || u.Name != "ada" {
+		t.Errorf("resumed as %+v", u)
 	}
 }
 
@@ -246,25 +283,24 @@ func TestLibraryLoadsPagesAsTheyShow(t *testing.T) {
 	fs := newFakeServer(t, 250)
 	h := signedIn(t, fs)
 	a := h.app
-	f := a.openFeed("")
-	h.until("the first page", func() bool { return len(f.posts) > 0 })
-	if len(f.posts) != a.s.PageSize || f.total != 250 {
-		t.Fatalf("%d posts of %d after the first page", len(f.posts), f.total)
+	a.router.Push("/posts")
+	h.settle(0)
+	f := a.feedOf("")
+	h.until("the first page", func() bool { return len(f.posts.Peek()) > 0 })
+	if len(f.posts.Peek()) != a.cfg.Peek().PageSize || f.total.Peek() != 250 {
+		t.Fatalf("%d posts of %d after the first page", len(f.posts.Peek()), f.total.Peek())
 	}
+	h.settle(0)
 	if !h.tt.HasText("250 posts") {
 		t.Error("the count isn't shown")
 	}
 	// Scrolling to the end loads the rest.
-	for range 40 {
-		h.tt.Scroll(500, 400, 0, 4000)
-		h.settle(0)
-		if f.done {
-			break
-		}
-	}
-	h.until("every page", func() bool { return f.done })
-	if len(f.posts) != 250 {
-		t.Errorf("%d posts loaded", len(f.posts))
+	h.until("every page", func() bool {
+		h.tt.Scroll(ui.Point{X: 500, Y: 400}, 0, 4000)
+		return f.done.Peek()
+	})
+	if len(f.posts.Peek()) != 250 {
+		t.Errorf("%d posts loaded", len(f.posts.Peek()))
 	}
 }
 
@@ -272,27 +308,29 @@ func TestInspectorSavesOnlyWhatChanged(t *testing.T) {
 	fs := newFakeServer(t, 5)
 	h := signedIn(t, fs)
 	a := h.app
-	f := a.openFeed("")
-	h.until("the posts", func() bool { return len(f.posts) == 5 })
-	f.cursor = 0
-	h.until("the inspector", func() bool { return a.insp.post != nil })
-	a.insp.draft.tags = append(a.insp.draft.tags, "dog")
-	a.insp.draft.safety = oxibooru.Sketchy
-	h.tt.Frame()
+	a.router.Push("/posts")
+	h.settle(0)
+	f := a.feedOf("")
+	h.until("the posts", func() bool { return len(f.posts.Peek()) == 5 })
+	f.cursor.Set(f.posts.Peek()[0].ID)
+	h.until("the inspector", func() bool { return a.insp.post.Peek() != nil })
+	a.insp.draft.tags.Update(func(tags []string) []string { return append(slices.Clip(tags), "dog") })
+	a.insp.draft.safety.Set(oxibooru.Sketchy)
+	h.settle(0)
 	if err := h.tt.Click("Save"); err != nil {
 		t.Fatal(err)
 	}
-	h.until("saving", func() bool { return len(fs.updates) == 1 && !a.insp.saving })
-	got := fs.updates[0]
+	h.until("saving", func() bool { return len(fs.updated()) == 1 && !a.insp.saving.Peek() })
+	got := fs.updated()[0]
 	if got["version"] != "v1" || got["safety"] != "sketchy" || len(got) != 3 {
 		t.Errorf("update %v", got)
 	}
 	if tags := got["tags"].([]any); len(tags) != 2 || tags[1] != "dog" {
 		t.Errorf("tags %v", tags)
 	}
-	h.until("the grid to follow", func() bool { return len(f.posts[0].Tags) == 2 })
-	if f.posts[0].Safety != oxibooru.Sketchy {
-		t.Errorf("the grid's post %+v", f.posts[0])
+	h.until("the grid to follow", func() bool { return len(f.posts.Peek()[0].Tags) == 2 })
+	if p := f.posts.Peek()[0]; p.Safety != oxibooru.Sketchy {
+		t.Errorf("the grid's post %+v", p)
 	}
 	if recent := a.recentTags(); !slices.Contains(recent, "dog") {
 		t.Errorf("recent tags %v", recent)
@@ -303,26 +341,31 @@ func TestBulkEditAddsTagsToEveryPost(t *testing.T) {
 	fs := newFakeServer(t, 4)
 	h := signedIn(t, fs)
 	a := h.app
-	f := a.openFeed("")
-	h.until("the posts", func() bool { return len(f.posts) == 4 })
-	for _, p := range f.posts[:3] {
-		f.chosen.Add(p.ID)
+	a.router.Push("/posts")
+	h.settle(0)
+	f := a.feedOf("")
+	h.until("the posts", func() bool { return len(f.posts.Peek()) == 4 })
+	var ids []int64
+	for _, p := range f.posts.Peek()[:3] {
+		ids = append(ids, p.ID)
 	}
+	f.chosen.Replace(ids...)
 	h.settle(0)
 	if !h.tt.HasText("3 posts chosen") {
 		t.Fatalf("no bulk editor: %q", h.tt.Texts())
 	}
 	a.bulkEdit(f.chosenPosts(), bulkChange{add: []string{"bird"}})
-	h.until("the bulk edit", func() bool { return !a.insp.bulkBusy })
-	if len(fs.updates) != 3 {
-		t.Fatalf("%d updates", len(fs.updates))
+	h.until("the bulk edit", func() bool { return !a.insp.bulkBusy.Peek() })
+	if n := len(fs.updated()); n != 3 {
+		t.Fatalf("%d updates", n)
 	}
-	for _, p := range f.posts[:3] {
+	posts := f.posts.Peek()
+	for _, p := range posts[:3] {
 		if !slices.Contains(p.TagNames(), "bird") {
 			t.Errorf("post %d tags %v", p.ID, p.TagNames())
 		}
 	}
-	if slices.Contains(f.posts[3].TagNames(), "bird") {
+	if slices.Contains(posts[3].TagNames(), "bird") {
 		t.Error("the post not chosen changed")
 	}
 }
@@ -351,18 +394,18 @@ func TestDroppedFilesUploadWithTheSearchTags(t *testing.T) {
 	if a.router.Path() != "/uploads" {
 		t.Fatalf("page %s", a.router.Path())
 	}
-	if len(a.up.items) != 2 {
-		t.Fatalf("%d uploads queued", len(a.up.items))
+	if n := len(a.up.items.Peek()); n != 2 {
+		t.Fatalf("%d uploads queued", n)
 	}
-	if !slices.Equal(a.up.tags, []string{"cat"}) {
-		t.Errorf("tags of the uploads %v", a.up.tags)
+	if tags := a.up.tags.Peek(); !slices.Equal(tags, []string{"cat"}) {
+		t.Errorf("tags of the uploads %v", tags)
 	}
 	h.settle(0)
 	if err := h.tt.Click("Upload 2 Files"); err != nil {
 		t.Fatal(err)
 	}
-	h.until("the uploads", func() bool { return !a.up.running && len(fs.created) == 2 })
-	for _, c := range fs.created {
+	h.until("the uploads", func() bool { return !a.up.running.Peek() && len(fs.made()) == 2 })
+	for _, c := range fs.made() {
 		if c["contentToken"] != "upload-token" || c["safety"] != "safe" {
 			t.Errorf("created %v", c)
 		}
@@ -370,11 +413,12 @@ func TestDroppedFilesUploadWithTheSearchTags(t *testing.T) {
 			t.Errorf("tags %v", tags)
 		}
 	}
-	for _, it := range a.up.items {
+	for _, it := range a.up.items.Peek() {
 		if it.state != upDone {
 			t.Errorf("%s: state %d, %v", it.name, it.state, it.err)
 		}
 	}
+	h.settle(0)
 	if !strings.Contains(strings.Join(h.tt.Texts(), " "), "Open") {
 		t.Error("the finished uploads don't open their posts")
 	}
@@ -384,24 +428,28 @@ func TestViewerGoesThroughTheSearch(t *testing.T) {
 	fs := newFakeServer(t, 3)
 	h := signedIn(t, fs)
 	a := h.app
-	f := a.openFeed("")
-	h.until("the posts", func() bool { return len(f.posts) == 3 })
-	a.openPost(f, f.posts[0].ID)
-	h.until("the picture", func() bool { return a.viewer.media != nil && a.viewer.media.image != nil })
+	a.router.Push("/posts")
+	h.settle(0)
+	f := a.feedOf("")
+	h.until("the posts", func() bool { return len(f.posts.Peek()) == 3 })
+	posts := f.posts.Peek()
+	a.openPost(f, posts[0].ID)
+	picture := func(id int64) bool {
+		m := a.viewer.media.Peek()
+		return a.viewer.id.Peek() == id && m != nil && m.postID == id && m.image != nil
+	}
+	h.until("the picture", func() bool { return picture(posts[0].ID) })
 
 	h.tt.Key(0, ui.KeyRight)
-	next := f.posts[1].ID
-	h.until("the next picture", func() bool {
-		m := a.viewer.media
-		return a.viewer.id == next && m != nil && m.postID == next && m.image != nil
-	})
-	m := a.viewer.media
+	next := posts[1].ID
+	h.until("the next picture", func() bool { return picture(next) })
+	m := a.viewer.media.Peek()
 	h.settle(200 * time.Millisecond)
-	if a.viewer.media != m || m.closed {
+	if a.viewer.media.Peek() != m || m.closed {
 		t.Error("the next post's picture was dropped")
 	}
-	if f.cursor != 1 || !f.chosen.Has(next) {
-		t.Errorf("the library's cursor %d", f.cursor)
+	if f.cursor.Peek() != next || !f.chosen.PeekHas(next) {
+		t.Errorf("the library's cursor %d", f.cursor.Peek())
 	}
 	h.tt.Key(0, ui.KeyEscape)
 	h.settle(0)
@@ -417,12 +465,13 @@ func TestFilesDroppedOnTheWindowQueueUploads(t *testing.T) {
 	h.settle(0)
 	file := filepath.Join(t.TempDir(), "dropped.png")
 	os.WriteFile(file, fs.thumb, 0o600)
-	if !h.tt.DropFiles(700, 400, file) {
+	if !h.tt.DropFiles(ui.Point{X: 700, Y: 400}, file) {
 		t.Fatal("the window took no files")
 	}
 	h.settle(0)
-	if a.router.Path() != "/uploads" || len(a.up.items) != 1 || a.up.items[0].path != file {
-		t.Errorf("page %s, %d uploads", a.router.Path(), len(a.up.items))
+	items := a.up.items.Peek()
+	if a.router.Path() != "/uploads" || len(items) != 1 || items[0].path != file {
+		t.Errorf("page %s, %d uploads", a.router.Path(), len(items))
 	}
 }
 
@@ -436,23 +485,23 @@ func TestUploadsLikePostsThereWaitForTheUser(t *testing.T) {
 	os.WriteFile(file, fs.thumb, 0o600)
 	a.up.addFiles([]string{file})
 	a.up.start()
-	h.until("the review", func() bool { return !a.up.running })
-	it := a.up.items[0]
-	if it.state != upReview || len(it.lookalikes) != 1 || !it.lookalikes[0].relate || len(fs.created) != 0 {
-		t.Fatalf("state %d, lookalikes %+v, %d made", it.state, it.lookalikes, len(fs.created))
+	h.until("the review", func() bool { return !a.up.running.Peek() })
+	it := a.up.items.Peek()[0]
+	if it.state != upReview || len(it.lookalikes) != 1 || !it.lookalikes[0].relate.Peek() || len(fs.made()) != 0 {
+		t.Fatalf("state %d, lookalikes %+v, %d made", it.state, it.lookalikes, len(fs.made()))
 	}
 	a.router.Push("/uploads")
 	h.settle(0)
 	if !h.tt.HasText("Copy tags") || !h.tt.HasText("Upload 1 File") {
 		t.Errorf("no review: %q", h.tt.Texts())
 	}
-	it.lookalikes[0].copyTags = true
+	it.lookalikes[0].copyTags.Set(true)
 	a.up.start()
-	h.until("the upload", func() bool { return !a.up.running })
-	if it.state != upDone || len(fs.created) != 1 {
+	h.until("the upload", func() bool { return !a.up.running.Peek() })
+	if it.state != upDone || len(fs.made()) != 1 {
 		t.Fatalf("state %d: %v", it.state, it.err)
 	}
-	made := fs.created[0]
+	made := fs.made()[0]
 	if rel := made["relations"].([]any); len(rel) != 1 || rel[0] != float64(1) {
 		t.Errorf("relations %v", made["relations"])
 	}
@@ -464,6 +513,7 @@ func TestUploadsLikePostsThereWaitForTheUser(t *testing.T) {
 func TestHelpShowsTheServerAndTheSyntax(t *testing.T) {
 	fs := newFakeServer(t, 2)
 	h := signedIn(t, fs)
+	h.settle(0)
 	if err := h.tt.Click("Help"); err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +521,7 @@ func TestHelpShowsTheServerAndTheSyntax(t *testing.T) {
 	if !h.tt.HasText("Fake") || !h.tt.HasText(fs.URL+"/") {
 		t.Errorf("no server: %q", h.tt.Texts())
 	}
-	h.app.help.tab = 1
+	h.app.help.tab.Set(1)
 	h.settle(0)
 	if !h.tt.HasText("special:tumbleweed") {
 		t.Errorf("no syntax: %q", h.tt.Texts())
@@ -483,7 +533,7 @@ func TestLockWaitsForThePIN(t *testing.T) {
 	s := &settings.Settings{PINHash: hashPIN("1234")}
 	h := newHarness(t, s)
 	a := h.app
-	if !a.lock.locked {
+	if !a.lock.locked.Peek() {
 		t.Fatal("a PIN doesn't lock the app as it starts")
 	}
 	signIn(t, h, fs)
@@ -491,32 +541,32 @@ func TestLockWaitsForThePIN(t *testing.T) {
 	os.WriteFile(file, fs.thumb, 0o600)
 	a.Upload(file)
 	h.tt.Frame()
-	if len(a.up.items) != 0 {
+	if len(a.up.items.Peek()) != 0 {
 		t.Fatal("files upload while locked")
 	}
 
-	a.lock.pin = "4321"
+	a.lock.pin.Set("4321")
 	a.tryPIN()
-	if !a.lock.locked || a.lock.err == "" {
+	if !a.lock.locked.Peek() || a.lock.err.Peek() == "" {
 		t.Fatal("a wrong PIN unlocks")
 	}
-	a.lock.pin = "1234"
+	a.lock.pin.Set("1234")
 	a.tryPIN()
-	if a.lock.locked {
+	if a.lock.locked.Peek() {
 		t.Fatal("the PIN doesn't unlock")
 	}
-	if a.router.Path() != "/uploads" || len(a.up.items) != 1 {
-		t.Errorf("page %s, %d uploads after unlocking", a.router.Path(), len(a.up.items))
+	if a.router.Path() != "/uploads" || len(a.up.items.Peek()) != 1 {
+		t.Errorf("page %s, %d uploads after unlocking", a.router.Path(), len(a.up.items.Peek()))
 	}
 
 	a.Lock()
-	if !a.lock.locked {
+	if !a.lock.locked.Peek() {
 		t.Error("Lock doesn't lock")
 	}
-	a.s.PINHash = ""
+	a.cfg.Update(func(st *settings.Settings) { st.PINHash = "" })
 	a.unlock()
 	a.Lock()
-	if a.lock.locked {
+	if a.lock.locked.Peek() {
 		t.Error("Lock locks without a PIN")
 	}
 }
@@ -527,21 +577,20 @@ func TestClickingAThumbnailChoosesIt(t *testing.T) {
 	a := h.app
 	a.router.Push("/posts")
 	h.until("the posts", func() bool { _, ok := h.tt.Find("Post 5"); return ok })
-	f := a.feeds[len(a.feeds)-1]
+	f := a.feedOf("")
 	click := func(mods ui.Modifiers, label string) {
 		t.Helper()
-		r, ok := h.tt.Find(label)
-		if !ok {
-			t.Fatalf("no %s", label)
-		}
-		h.tt.ClickAtWith(mods, r.X+r.W/2, r.Y+r.H/2)
-		h.tt.Frame()
+		p := h.center(label)
+		h.tt.HoldModifiers(mods)
+		h.tt.ClickAt(p)
+		h.tt.HoldModifiers(0)
+		h.settle(0)
 	}
-	chosen := func() []int64 { return slices.Sorted(f.chosen.All()) }
+	chosen := func() []int64 { return slices.Sorted(slices.Values(f.chosen.PeekKeys())) }
 
 	click(0, "Post 3")
-	if p := f.current(); p == nil || p.ID != 3 || !slices.Equal(chosen(), []int64{3}) || a.insp.id != 3 {
-		t.Fatalf("a click chose %v, the inspector shows %d", chosen(), a.insp.id)
+	if p := f.current(); p == nil || p.ID != 3 || !slices.Equal(chosen(), []int64{3}) || a.insp.id.Peek() != 3 {
+		t.Fatalf("a click chose %v, the inspector shows %d", chosen(), a.insp.id.Peek())
 	}
 	click(ui.Cmd, "Post 5")
 	if !slices.Equal(chosen(), []int64{3, 5}) {
@@ -551,8 +600,9 @@ func TestClickingAThumbnailChoosesIt(t *testing.T) {
 	if !slices.Equal(chosen(), []int64{1, 2, 3, 4, 5}) {
 		t.Errorf("Shift-click chose %v", chosen())
 	}
-	click(0, "Post 2")
-	click(0, "Post 2")
+	h.tt.ClickAt(h.center("Post 2"))
+	h.tt.ClickCount(h.center("Post 2"), 2)
+	h.settle(0)
 	if a.router.Path() != "/post/2" {
 		t.Errorf("a double click went to %s", a.router.Path())
 	}
@@ -565,23 +615,25 @@ func TestDraggingPostsOutGivesTheirFiles(t *testing.T) {
 	a.router.Push("/posts")
 	h.until("the posts", func() bool { _, ok := h.tt.Find("Post 2"); return ok })
 
-	r, _ := h.tt.Find("Post 2")
-	h.tt.Press(r.X+r.W/2, r.Y+r.H/2)
-	h.tt.Move(r.X+r.W/2+40, r.Y+r.H/2+40)
+	p := h.center("Post 2")
+	to := ui.Point{X: p.X + 40, Y: p.Y + 40}
+	h.tt.Press(p, 0)
+	h.tt.MoveTo(to)
 	h.tt.Frame()
-	if !a.draggingOut {
+	if !a.draggingOut.Peek() {
 		t.Fatal("dragging a post doesn't start a drag")
 	}
 	dropped := filepath.Join(t.TempDir(), "post-2.png")
 	os.WriteFile(dropped, fs.thumb, 0o600)
-	h.tt.DropFiles(r.X+r.W/2+40, r.Y+r.H/2+40, dropped)
+	h.tt.DropFiles(to, dropped)
 	h.tt.Frame()
-	if len(a.up.items) != 0 {
+	if len(a.up.items.Peek()) != 0 {
 		t.Errorf("a post dragged onto the window uploads again")
 	}
 
-	f := a.feeds[len(a.feeds)-1]
-	d := a.dragData([]*oxibooru.Post{&f.posts[f.index(2)]})
+	f := a.feedOf("")
+	post := f.posts.Peek()[f.index(2)]
+	d := a.dragData([]*oxibooru.Post{&post})
 	files, err := d.Files()
 	if err != nil || len(files) != 1 || filepath.Base(files[0]) != "post-2.png" {
 		t.Fatalf("dragged %v, %v", files, err)
@@ -608,7 +660,7 @@ func TestFilterBarSetsTokensOfTheSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	if err := h.tt.ChooseMenuItem("Portrait"); err != nil {
+	if err := h.choose("Portrait"); err != nil {
 		t.Fatalf("%v; menu %v", err, h.tt.Menu())
 	}
 	h.settle(0)
@@ -619,7 +671,7 @@ func TestFilterBarSetsTokensOfTheSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	h.tt.ChooseMenuItem("Without Notes")
+	h.choose("Without Notes")
 	h.settle(0)
 	h.shot("filters")
 	if err := h.tt.Click("Clear"); err != nil {
@@ -651,32 +703,36 @@ func TestLayoutsShowThePosts(t *testing.T) {
 	h := signedIn(t, fs)
 	a := h.app
 	a.router.Replace(postsURL(""))
-	f := a.openFeed("")
-	h.until("the posts", func() bool { return len(f.posts) == 40 })
+	h.settle(0)
+	f := a.feedOf("")
+	h.until("the posts", func() bool { return len(f.posts.Peek()) == 40 })
 
 	for _, layout := range []string{layoutJustified, layoutMasonry} {
-		a.s.Layout = layout
+		a.cfg.Update(func(st *settings.Settings) { st.Layout = layout })
 		h.settle(100 * time.Millisecond)
 		h.shot("layout-" + layout)
-		if len(f.flow.rects) != 40 {
-			t.Fatalf("%s placed %d posts", layout, len(f.flow.rects))
+		fl := f.flow.Peek()
+		if len(fl.rects) != 40 {
+			t.Fatalf("%s placed %d posts", layout, len(fl.rects))
 		}
-		f.click(0, 0)
+		posts := f.posts.Peek()
+		f.click(posts[0].ID, 0)
 		h.settle(0)
 		h.tt.Key(0, ui.KeyDown)
 		h.settle(0)
-		first, below := f.flow.rects[0], f.flow.rects[f.cursor]
-		if f.cursor <= 0 || below.Y <= first.Y || below.X >= first.X+first.W {
-			t.Errorf("%s: Down went to post %d at %+v from %+v", layout, f.cursor, below, first)
+		i := f.index(f.cursor.Peek())
+		first, below := fl.rects[0], fl.rects[max(i, 0)]
+		if i <= 0 || below.Y <= first.Y || below.X >= first.X+first.W {
+			t.Errorf("%s: Down went to post %d at %+v from %+v", layout, i, below, first)
 		}
 		h.tt.Key(ui.Shift, ui.KeyRight)
 		h.settle(0)
-		if f.chosen.Len() != 2 {
-			t.Errorf("%s: Shift+Right chose %d posts", layout, f.chosen.Len())
+		if n := f.chosen.PeekLen(); n != 2 {
+			t.Errorf("%s: Shift+Right chose %d posts", layout, n)
 		}
 	}
 
-	a.s.Layout = layoutList
+	a.cfg.Update(func(st *settings.Settings) { st.Layout = layoutList })
 	h.settle(100 * time.Millisecond)
 	h.shot("layout-list")
 	if !h.tt.HasText("#40") || !h.tt.HasText("400 × 300") {
@@ -701,15 +757,16 @@ func TestSavedSearchEditorMakesTheQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	d := &a.saveSearch
-	if len(d.rules) != 1 || d.rules[0].field.label != "Tag" || !slices.Equal(d.rules[0].values, []string{"cat"}) {
-		t.Fatalf("the editor read %d rules from the search", len(d.rules))
+	d := a.saveSearch
+	rules := d.rules.Peek()
+	if len(rules) != 1 || rules[0].field.label != "Tag" || !slices.Equal(rules[0].values.Peek(), []string{"cat"}) {
+		t.Fatalf("the editor read %d rules from the search", len(rules))
 	}
 	if err := h.tt.Click("Field"); err != nil {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	if err := h.tt.ChooseMenuItem("Type"); err != nil {
+	if err := h.choose("Type"); err != nil {
 		t.Fatalf("%v; menu %v", err, h.tt.Menu())
 	}
 	h.settle(0)
@@ -721,14 +778,14 @@ func TestSavedSearchEditorMakesTheQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	h.tt.ChooseMenuItem("Is Not")
+	h.choose("Is Not")
 	h.settle(0)
 	if err := h.tt.Click("Add Rule"); err != nil {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	d.rules[1].values = []string{"cat"}
-	d.name = "Stills"
+	d.rules.Peek()[1].values.Set([]string{"cat"})
+	d.name.Set("Stills")
 	if err := h.tt.Click("Icon and color"); err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +800,7 @@ func TestSavedSearchEditorMakesTheQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	saved := a.s.Saved[a.sess.profile.ID]
+	saved := a.cfg.Peek().Saved[a.session().profile.ID]
 	want := settings.SavedSearch{Name: "Stills", Query: "-type:video cat", Icon: "star", Color: "green"}
 	if len(saved) != 1 || saved[0] != want {
 		t.Fatalf("saved %+v", saved)
@@ -756,10 +813,10 @@ func TestSavedSearchEditorMakesTheQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	h.tt.ChooseMenuItem("Edit…")
+	h.choose("Edit…")
 	h.settle(0)
-	if r := d.rules[0]; !d.open || d.index != 0 || r.field.label != "Type" || r.op != "not" {
-		t.Errorf("editing read the rules %+v", d.rules)
+	if r := d.rules.Peek()[0]; !d.open.Peek() || d.index != 0 || r.field.label != "Type" || r.op.Peek() != "not" {
+		t.Errorf("editing read the rules %+v", d.rules.Peek())
 	}
 	h.tt.Click("Cancel")
 	h.settle(0)
@@ -767,7 +824,7 @@ func TestSavedSearchEditorMakesTheQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.settle(0)
-	if !d.open || d.index != -1 || d.name != "" {
+	if !d.open.Peek() || d.index != -1 || d.name.Peek() != "" {
 		t.Error("New Saved Search didn't open an empty editor")
 	}
 }
@@ -782,26 +839,32 @@ func TestPaletteGoesToWhatItFinds(t *testing.T) {
 	fs.pools = []oxibooru.Pool{{ID: 7, Names: []string{"Summer_Trip"}, Category: "default", PostCount: 12}}
 	h := signedIn(t, fs)
 	a := h.app
-	a.s.Saved[a.sess.profile.ID] = []settings.SavedSearch{{Name: "Best Cats", Query: "cat score:5.."}}
-	find := func(q string) []paletteItem {
-		t.Helper()
-		h.tt.Key(ui.Cmd, ui.KeyJ)
-		h.settle(0)
-		if !a.pal.open {
-			t.Fatal("Ctrl+J didn't open the palette")
-		}
-		h.tt.Type(q)
-		h.tt.Advance(time.Second)
-		h.until("the palette's search", func() bool { return a.pal.asked == q && len(a.pal.tags) > 0 })
-		h.settle(0)
+	a.keepSearch(-1, settings.SavedSearch{Name: "Best Cats", Query: "cat score:5.."})
+	h.settle(0)
+	listed := func() []paletteItem {
 		var items []paletteItem
-		for _, g := range a.paletteGroups(ui.LightTheme()) {
+		for _, g := range ui.Untrack(a.paletteGroups) {
 			items = append(items, g.items...)
 		}
 		return items
 	}
+	find := func(q, want string) []paletteItem {
+		t.Helper()
+		h.tt.Key(ui.Cmd, ui.KeyJ)
+		h.settle(0)
+		if !a.pal.open.Peek() {
+			t.Fatal("Ctrl+J didn't open the palette")
+		}
+		h.tt.Type(q)
+		h.tt.Advance(time.Second)
+		h.until("the palette's search", func() bool {
+			return a.pal.asked.Peek() == q && slices.ContainsFunc(listed(), func(it paletteItem) bool { return it.name == want })
+		})
+		h.settle(0)
+		return listed()
+	}
 
-	items := find("bc")
+	items := find("bc", "black_cat")
 	var names []string
 	for _, it := range items {
 		names = append(names, it.name)
@@ -813,17 +876,17 @@ func TestPaletteGoesToWhatItFinds(t *testing.T) {
 	h.tt.Key(0, ui.KeyDown)
 	h.tt.Key(0, ui.KeyEnter)
 	h.settle(0)
-	if a.pal.open || a.router.Query("q") != "black_cat" {
+	if a.pal.open.Peek() || a.router.Query("q") != "black_cat" {
 		t.Errorf("went to %q", a.router.Location())
 	}
 
-	if items := find("bluesky"); len(items) != 1 || items[0].name != "sky" || items[0].alias != "blue_sky" {
+	if items := find("bluesky", "sky"); len(items) != 1 || items[0].name != "sky" || items[0].alias != "blue_sky" {
 		t.Errorf("an alias found %+v", items)
 	}
 	h.tt.Key(0, ui.KeyEscape)
 	h.settle(0)
 
-	find("sumtrip")
+	find("sumtrip", "Summer_Trip")
 	h.tt.Key(0, ui.KeyEnter)
 	h.settle(0)
 	if a.router.Location() != "/pool/7" {

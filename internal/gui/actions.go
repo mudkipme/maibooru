@@ -10,54 +10,36 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/cache"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
+	"github.com/mudkipme/maibooru/internal/settings"
 )
 
 func urlQueryEscape(s string) string { return url.QueryEscape(s) }
 
-// saveLater saves the settings once they stop changing for a moment, as a
-// slider drags.
-func (a *App) saveLater() { a.saveAt = time.Now().Add(time.Second) }
-
-// flushSave saves the settings when saveLater asked for it and the moment
-// passed.
-func (a *App) flushSave(c *ui.Context) {
-	if a.saveAt.IsZero() {
-		return
-	}
-	if wait := time.Until(a.saveAt); wait > 0 {
-		c.After(wait)
-		return
-	}
-	a.saveAt = time.Time{}
-	a.save()
-}
-
 // postsMenu fills the menu of posts chosen in the library.
 func (a *App) postsMenu(m *ui.Menu, f *feed, posts []*oxibooru.Post) {
-	s := a.sess
+	s := a.session()
 	if len(posts) == 0 {
 		return
 	}
 	one := len(posts) == 1
 	if one {
-		if m.Item("Open").Shortcut(0, ui.KeyEnter).Chosen() {
+		m.Item("Open").Shortcut(0, ui.KeyEnter).OnClick(func() {
 			a.openPost(f, posts[0].ID)
-		}
-		if m.Item("Open in Default App").Chosen() {
+		})
+		m.Item("Open in Default App").OnClick(func() {
 			a.openExternally(posts[0])
-		}
-		if m.Item("Open in Browser").Chosen() {
+		})
+		m.Item("Open in Browser").OnClick(func() {
 			a.openURL(a.postLink(posts[0].ID))
-		}
+		})
 		m.Separator()
 	}
-	if s.user != nil && s.can("post_favorite") {
+	if s.me() != nil && s.can("post_favorite") {
 		allFav := true
 		for _, p := range posts {
 			allFav = allFav && p.OwnFavorite
@@ -66,20 +48,20 @@ func (a *App) postsMenu(m *ui.Menu, f *feed, posts []*oxibooru.Post) {
 		if allFav {
 			label = "Remove from Favorites"
 		}
-		if m.Item(label).Shortcut(0, ui.KeyL).Chosen() {
+		m.Item(label).Shortcut(0, ui.KeyL).OnClick(func() {
 			a.toggleFavorites(posts)
-		}
+		})
 	}
-	if s.user != nil && s.can("post_score") && one {
+	if s.me() != nil && s.can("post_score") && one {
 		p := posts[0]
 		m.Submenu("Rate", func(m *ui.Menu) {
 			for _, r := range []struct {
 				label string
 				score int
 			}{{"Like", 1}, {"Neutral", 0}, {"Dislike", -1}} {
-				if m.Item(r.label).Radio(p.OwnScore == r.score).Chosen() {
+				m.Item(r.label).Radio(p.OwnScore == r.score).OnClick(func() {
 					a.ratePost(p.ID, r.score)
-				}
+				})
 			}
 		})
 	}
@@ -90,73 +72,79 @@ func (a *App) postsMenu(m *ui.Menu, f *feed, posts []*oxibooru.Post) {
 				for _, p := range posts {
 					all = all && p.Safety == sf
 				}
-				if m.Item(safetyLabel(sf)).Radio(all).Chosen() {
+				m.Item(safetyLabel(sf)).Radio(all).OnClick(func() {
 					a.bulkEdit(posts, bulkChange{safety: sf})
-				}
+				})
 			}
 		})
 	}
 	if s.can("pool_edit_post") || s.can("pool_create") {
-		if m.Item("Add to Pool…").Chosen() {
-			a.insp.poolPicker = poolPicker{open: true, posts: postIDs(posts)}
-		}
+		m.Item("Add to Pool…").OnClick(func() {
+			a.pickPool(postIDs(posts))
+		})
 	}
 	m.Separator()
 	if one {
-		if m.Item("Copy Link").Shortcut(ui.Cmd, ui.KeyC).Chosen() {
+		m.Item("Copy Link").Shortcut(ui.Cmd, ui.KeyC).OnClick(func() {
 			a.copyText(a.postLink(posts[0].ID))
-		}
-		if m.Item("Copy Content Address").Chosen() {
+		})
+		m.Item("Copy Content Address").OnClick(func() {
 			a.copyText(s.client.DataURL(posts[0].ContentURL))
-		}
-		if m.Item("Copy ID").Chosen() {
+		})
+		m.Item("Copy ID").OnClick(func() {
 			a.copyText(strconv.FormatInt(posts[0].ID, 10))
-		}
+		})
 	}
 	label := "Save As…"
 	if !one {
 		label = fmt.Sprintf("Save %d Posts to Folder…", len(posts))
 	}
-	if m.Item(label).Chosen() {
+	m.Item(label).OnClick(func() {
 		a.export(posts)
-	}
+	})
 	if one {
 		if path, ok := a.opts.Cache.Cached(s.client.SiteURL(), posts[0]); ok {
-			if m.Item("Show in Folder").Chosen() && a.opts.Desktop != nil {
-				a.opts.Desktop.ShowInFolder(path)
+			if a.opts.Desktop != nil {
+				m.Item("Show in Folder").OnClick(func() { a.opts.Desktop.ShowInFolder(path) })
 			}
 		}
 	}
 	if one && s.can("post_reverse_search") {
-		if m.Item("Find Similar Posts").Chosen() {
+		m.Item("Find Similar Posts").OnClick(func() {
 			a.findSimilar(posts[0])
-		}
+		})
 	}
 	if one {
 		p := posts[0]
 		content := url.QueryEscape(s.client.DataURL(p.ContentURL))
 		m.Submenu("Search Elsewhere", func(m *ui.Menu) {
-			if m.Item("IQDB").Chosen() {
+			m.Item("IQDB").OnClick(func() {
 				a.openURL("https://iqdb.org/?url=" + content)
+			})
+			if p.ChecksumMD5 != "" {
+				m.Item("Danbooru").OnClick(func() {
+					a.openURL("https://danbooru.donmai.us/posts?tags=md5:" + p.ChecksumMD5)
+				})
 			}
-			if p.ChecksumMD5 != "" && m.Item("Danbooru").Chosen() {
-				a.openURL("https://danbooru.donmai.us/posts?tags=md5:" + p.ChecksumMD5)
-			}
-			if m.Item("Google Lens").Chosen() {
+			m.Item("Google Lens").OnClick(func() {
 				a.openURL("https://lens.google.com/uploadbyurl?url=" + content)
-			}
+			})
 		})
 	}
 	if one && (s.can("post_edit_content") || s.can("post_edit_thumbnail")) {
 		m.Submenu("Replace", func(m *ui.Menu) {
-			if s.can("post_edit_content") && m.Item("Content…").Chosen() {
-				a.replaceFile(posts[0], false)
+			if s.can("post_edit_content") {
+				m.Item("Content…").OnClick(func() {
+					a.replaceFile(posts[0], false)
+				})
 			}
-			if s.can("post_edit_thumbnail") && m.Item("Thumbnail…").Chosen() {
-				a.replaceFile(posts[0], true)
+			if s.can("post_edit_thumbnail") {
+				m.Item("Thumbnail…").OnClick(func() {
+					a.replaceFile(posts[0], true)
+				})
 			}
 			if s.can("post_edit_thumbnail") && posts[0].HasCustomThumbnail {
-				if m.Item("Discard Custom Thumbnail").Chosen() {
+				m.Item("Discard Custom Thumbnail").OnClick(func() {
 					id, version := posts[0].ID, posts[0].Version
 					async(a, func(ctx context.Context, c *oxibooru.Client) (*oxibooru.Post, error) {
 						return c.DiscardThumbnail(ctx, id, version)
@@ -167,19 +155,19 @@ func (a *App) postsMenu(m *ui.Menu, f *feed, posts []*oxibooru.Post) {
 						}
 						a.postChanged(np)
 					})
-				}
+				})
 			}
 		})
 	}
 	if s.can("post_feature") && one {
-		if m.Item("Feature on Front Page").Chosen() {
+		m.Item("Feature on Front Page").OnClick(func() {
 			a.featurePost(posts[0].ID)
-		}
+		})
 	}
 	if s.can("post_merge") && len(posts) == 2 {
-		if m.Item("Merge…").Chosen() {
-			a.insp.merge = mergeDialog{open: true, remove: *posts[1], into: *posts[0]}
-		}
+		m.Item("Merge…").OnClick(func() {
+			a.askMerge(*posts[1], *posts[0])
+		})
 	}
 	if s.can("post_delete") {
 		m.Separator()
@@ -187,9 +175,9 @@ func (a *App) postsMenu(m *ui.Menu, f *feed, posts []*oxibooru.Post) {
 		if !one {
 			label = fmt.Sprintf("Delete %d Posts", len(posts))
 		}
-		if m.Item(label+"…").Danger().Shortcut(0, ui.KeyDelete).Chosen() {
+		m.Item(label+"…").Danger().Shortcut(0, ui.KeyDelete).OnClick(func() {
 			a.deletePosts(posts)
-		}
+		})
 	}
 }
 
@@ -199,11 +187,6 @@ func postIDs(posts []*oxibooru.Post) []int64 {
 		ids[i] = p.ID
 	}
 	return ids
-}
-
-func (a *App) copyText(s string) {
-	a.clipboard = s
-	a.toast("Copied")
 }
 
 func (a *App) openURL(u string) {
@@ -220,15 +203,15 @@ func (a *App) openURL(u string) {
 // dragOut lets el drag posts into other apps, as files.
 func (a *App) dragOut(el ui.Element, posts func() []*oxibooru.Post) {
 	el.DragDataFrom(func() transfer.Data {
-		a.draggingOut = true
+		a.draggingOut.Set(true)
 		return a.dragData(posts())
-	}, transfer.DragOptions{Done: func(transfer.Result) { a.draggingOut = false }})
+	}, transfer.DragOptions{Done: func(transfer.Result) { a.draggingOut.Set(false) }})
 }
 
 // dragData offers the files of posts, downloading those not kept yet as
 // the drag goes: the app they're dropped on waits for them.
 func (a *App) dragData(posts []*oxibooru.Post) transfer.Data {
-	s := a.sess
+	s := a.session()
 	items := make([]transfer.Item, 0, len(posts))
 	for _, p := range posts {
 		post := *p
@@ -259,7 +242,7 @@ func (a *App) dragData(posts []*oxibooru.Post) transfer.Data {
 // toggleFavorites adds posts to the favorites, or takes them out when all
 // are in already.
 func (a *App) toggleFavorites(posts []*oxibooru.Post) {
-	if len(posts) == 0 || a.sess.user == nil {
+	if len(posts) == 0 || a.session().me() == nil {
 		return
 	}
 	fav := false
@@ -301,13 +284,13 @@ func (a *App) featurePost(id int64) {
 			return
 		}
 		a.toast("Featured on the front page")
-		a.home.loaded = false
+		a.home.stale()
 	})
 }
 
 // deletePosts asks, then deletes posts.
 func (a *App) deletePosts(posts []*oxibooru.Post) {
-	if len(posts) == 0 || !a.sess.can("post_delete") {
+	if len(posts) == 0 || !a.session().can("post_delete") {
 		return
 	}
 	title := "Delete this post?"
@@ -368,7 +351,7 @@ func (a *App) export(posts []*oxibooru.Post) {
 	for i, p := range posts {
 		snapshot[i] = *p
 	}
-	s := a.sess
+	s := a.session()
 	go func() {
 		var dests []string
 		if len(snapshot) == 1 {
@@ -438,7 +421,7 @@ func (a *App) openExternally(p *oxibooru.Post) {
 		return
 	}
 	post := *p
-	s := a.sess
+	s := a.session()
 	a.toast("Opening post " + strconv.FormatInt(post.ID, 10) + "…")
 	go func() {
 		path, err := a.opts.Cache.Fetch(s.ctx, s.client, &post, nil)
@@ -500,7 +483,7 @@ func (a *App) replaceFile(p *oxibooru.Post, thumbnail bool) {
 				}
 				a.postChanged(np)
 				if v := a.viewer.post(); v != nil && v.ID == np.ID {
-					a.viewer.id = 0
+					a.viewer.reloadMedia(a)
 				}
 				a.toast("Replaced")
 			})
@@ -510,11 +493,16 @@ func (a *App) replaceFile(p *oxibooru.Post, thumbnail bool) {
 
 // findSimilar searches for the posts that look like a post.
 func (a *App) findSimilar(p *oxibooru.Post) {
-	sd := &a.insp.similar
-	*sd = similarDialog{open: true, post: *p, busy: true}
-	u := a.sess.client.DataURL(p.ContentURL)
+	sd := a.similar
+	sd.post = *p
+	sd.found.Set(nil)
+	sd.err.Set(nil)
+	sd.busy.Set(true)
+	sd.open.Set(true)
+	sess := a.session()
+	u := sess.client.DataURL(p.ContentURL)
 	if p.Type != oxibooru.TypeImage && p.Type != oxibooru.TypeAnimation {
-		u = a.sess.client.DataURL(p.ThumbnailURL)
+		u = sess.client.DataURL(p.ThumbnailURL)
 	}
 	id := p.ID
 	async(a, func(ctx context.Context, c *oxibooru.Client) (*oxibooru.ImageSearch, error) {
@@ -523,17 +511,21 @@ func (a *App) findSimilar(p *oxibooru.Post) {
 		if sd.post.ID != id {
 			return
 		}
-		sd.busy, sd.err = false, err
-		if err == nil {
-			for _, s := range r.SimilarPosts {
-				if s.Post.ID != id {
-					sd.found = append(sd.found, s)
-				}
-			}
-			if r.ExactPost != nil && r.ExactPost.ID != id {
-				sd.found = append([]oxibooru.SimilarPost{{Post: *r.ExactPost}}, sd.found...)
+		sd.busy.Set(false)
+		sd.err.Set(err)
+		if err != nil {
+			return
+		}
+		var found []oxibooru.SimilarPost
+		if r.ExactPost != nil && r.ExactPost.ID != id {
+			found = append(found, oxibooru.SimilarPost{Post: *r.ExactPost})
+		}
+		for _, sp := range r.SimilarPosts {
+			if sp.Post.ID != id {
+				found = append(found, sp)
 			}
 		}
+		sd.found.Set(found)
 	})
 }
 
@@ -546,7 +538,7 @@ type bulkChange struct {
 // bulkEdit applies a change to posts, one after another.
 func (a *App) bulkEdit(posts []*oxibooru.Post, ch bulkChange) {
 	ids := postIDs(posts)
-	a.insp.bulkBusy = true
+	a.insp.bulkBusy.Set(true)
 	async(a, func(ctx context.Context, c *oxibooru.Client) ([]*oxibooru.Post, error) {
 		var out []*oxibooru.Post
 		var errs []error
@@ -583,13 +575,13 @@ func (a *App) bulkEdit(posts []*oxibooru.Post, ch bulkChange) {
 		}
 		return out, errors.Join(errs...)
 	}, func(changed []*oxibooru.Post, err error) {
-		a.insp.bulkBusy = false
+		a.insp.bulkBusy.Set(false)
 		for _, p := range changed {
 			a.postChanged(p)
 		}
 		if len(ch.add) > 0 {
-			a.s.AddRecentTags(a.sess.profile.ID, ch.add...)
-			a.save()
+			profile := a.session().profile.ID
+			a.setting(func(st *settings.Settings) { st.AddRecentTags(profile, ch.add...) })
 		}
 		if err != nil {
 			a.fail(err)

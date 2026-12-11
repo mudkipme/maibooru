@@ -3,74 +3,61 @@ package gui
 import (
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
+// flat is the look of the app's flat buttons, which show only as the
+// pointer comes.
+var flat = s.Of(
+	s.Radius(radius), noShrink, s.Align(s.Center),
+	s.Hover(s.Background(s.Palette.SurfaceHover)),
+	s.Pressed(s.Background(s.Palette.SurfacePressed)),
+)
+
+// switchedOn is the look of a flat button switched on.
+var switchedOn = s.Of(s.Background(s.Palette.Accent.Alpha(0.16)), s.TextColor(s.Palette.Accent))
+
 // iconButton is a flat button showing an icon, named and explained by
 // label.
-func iconButton(c *ui.Context, ic *ui.SVG, label string) ui.Element {
-	t := c.Theme()
-	b := ui.ButtonBase(c).Size(30, 30).Shrink(0).Radius(t.Radius).Center().Label(label).Tooltip(label)
-	switch {
-	case b.Pressed():
-		b.Background(t.SurfacePressed)
-	case b.Hovered():
-		b.Background(t.SurfaceHover)
-	}
-	b.Children(func() { ui.Icon(c, ic).FontSize(16) })
-	return b
+func iconButton[V ui.SVGValue](ic V, label string) ui.Element {
+	return ui.ButtonBase().Label(label).Tooltip(label).Style(flat, s.Size(30, 30), s.Justify(s.Center)).Children(func() {
+		ui.Icon(ic).Style(s.FontSize(16))
+	})
 }
 
 // toolButton is a flat button showing an icon and a text.
-func toolButton(c *ui.Context, ic *ui.SVG, text string) ui.Element {
-	t := c.Theme()
-	b := ui.ButtonBase(c).Height(30).Shrink(0).Padding(0, 10).Gap(6).Radius(t.Radius).AlignItems(ui.Center).Label(text)
-	switch {
-	case b.Pressed():
-		b.Background(t.SurfacePressed)
-	case b.Hovered():
-		b.Background(t.SurfaceHover)
-	}
-	b.Children(func() {
+func toolButton[V ui.StringValue](ic *ui.SVG, text V, label string) ui.Element {
+	return ui.ButtonBase().Label(label).Style(flat, s.Direction(s.Horizontal), s.Height(30), s.Padding(0, 10), s.Gap(6)).Children(func() {
 		if ic != nil {
-			ui.Icon(c, ic).FontSize(15)
+			ui.Icon(ic).Style(s.FontSize(15))
 		}
-		ui.Text(c, text).SingleLine()
+		ui.Text(text).Style(oneLine)
 	})
-	return b
 }
 
 // menuButton is a flat button opening a menu, showing an icon, a text and
-// an arrow.
-func menuButton(c *ui.Context, ic *ui.SVG, text, label string, build func(m *ui.Menu)) ui.Element {
-	t := c.Theme()
-	b := ui.ButtonBase(c).Height(30).Shrink(0).Padding(0, 8, 0, 10).Gap(6).Radius(t.Radius).AlignItems(ui.Center).Label(label).Tooltip(label)
-	switch {
-	case b.Pressed():
-		b.Background(t.SurfacePressed)
-	case b.Hovered():
-		b.Background(t.SurfaceHover)
-	}
-	b.Children(func() {
+// an arrow; either may be nil.
+func menuButton(ic func() *ui.SVG, text func() string, label string, build func(m *ui.Menu)) ui.Element {
+	return ui.ButtonBase().Label(label).Tooltip(label).Style(flat, s.Direction(s.Horizontal), s.Height(30), s.Padding(0, 8, 0, 10), s.Gap(6)).Children(func() {
 		if ic != nil {
-			ui.Icon(c, ic).FontSize(15)
+			ui.Icon(ic).Style(s.FontSize(15))
 		}
-		if text != "" {
-			ui.Text(c, text).SingleLine()
+		if text != nil {
+			ui.Text(text).Style(oneLine)
 		}
-		ui.Icon(c, iconChevronD).FontSize(12).TextColor(t.TextMuted)
-	})
-	b.PopoverMenuButton(build)
-	return b
+		ui.Icon(iconChevronD).Style(s.FontSize(12), muted)
+	}).PopoverMenuButton(build)
 }
 
-// on marks a flat button as switched on.
-func on(b ui.Element, active bool, c *ui.Context) ui.Element {
-	if active {
-		t := c.Theme()
-		b.Background(t.Accent.Alpha(0.16)).TextColor(t.Accent)
-	}
-	return b
+// on marks a flat button as switched on while active.
+func on[V s.BoolValue](b ui.Element, active V) ui.Element {
+	return b.Style(s.When(active, switchedOn))
+}
+
+// grid2 is a grid of two columns, the first as wide as what it holds.
+func grid2(gapX, gapY float32) ui.Element {
+	return ui.Box().Style(s.Columns(s.Tracks(s.FitContent(), s.Fr(1))), s.GapX(gapX), s.GapY(gapY))
 }
 
 // syntaxExample is a token of a search, and what it finds.
@@ -111,26 +98,23 @@ var (
 
 // syntaxHelp is a button showing the tokens a page's search takes, each
 // added to the search by a click.
-func syntaxHelp(c *ui.Context, open *bool, examples []syntaxExample, query *string) {
-	t := c.Theme()
-	b := iconButton(c.Key("syntax"), iconInfo, "Search syntax")
-	if b.Clicked() {
-		*open = !*open
-	}
-	ui.Popover(c, b, open, func() {
-		ui.Grid(c).ColumnTracks(ui.FitContent(), ui.Fr(1)).GapX(14).GapY(6).Width(440).Children(func() {
+func syntaxHelp(examples []syntaxExample, query *ui.Signal[string]) {
+	open := ui.NewSignal(false)
+	b := iconButton(iconInfo, "Search syntax").OnClick(func() { open.Set(!open.Peek()) })
+	ui.Popover(b, open, func(ui.Element) {
+		grid2(14, 6).Style(s.Width(440)).Children(func() {
 			for _, ex := range examples {
-				if ui.Link(c.Key(ex.token), ex.token, "").FontSize(13).Clicked() {
-					q := *query
+				ui.Link(ex.token, "").Style(s.FontSize(13)).OnClick(func() {
+					q := query.Peek()
 					if q != "" && !strings.ContainsAny(q, ":*") {
 						q = "*" + q + "*"
 					}
-					*query = strings.TrimSpace(q + " " + ex.token)
-					*open = false
-				}
-				ui.Text(c, ex.about).FontSize(12).TextColor(t.TextMuted)
+					query.Set(strings.TrimSpace(q + " " + ex.token))
+					open.Set(false)
+				})
+				ui.Text(ex.about).Style(small, muted)
 			}
 		})
-		ui.Text(c, "A minus before a token excludes it; ranges take a..b, lists a,b,c.").FontSize(12).TextColor(t.TextMuted).Width(440)
+		ui.Text("A minus before a token excludes it; ranges take a..b, lists a,b,c.").Style(small, muted, s.Width(440), s.Wrap(true))
 	})
 }

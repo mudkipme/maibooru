@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 )
 
@@ -70,16 +69,13 @@ func booruMarkdown(text string, shown func(i int) bool) string {
 
 // richText shows Oxibooru's text, as comments, descriptions and notes hold
 // it, its spoilers revealed as they are clicked.
-func (a *App) richText(c *ui.Context, key, text string) ui.Element {
-	if a.spoilers == nil {
-		a.spoilers = map[string]bool{}
-	}
-	shown := func(i int) bool { return a.spoilers[key+"#"+strconv.Itoa(i)] }
-	return markdown.View(c.Key("md:"+key), booruMarkdown(text, shown), &markdown.Options{
+func (a *App) richText(key, text string) *markdown.ViewElement {
+	shown := func(i int) bool { return a.spoilers.Has(key + "#" + strconv.Itoa(i)) }
+	return markdown.View(func() string { return booruMarkdown(text, shown) }, &markdown.Options{
 		OnLink: func(dest string) {
 			switch {
 			case strings.HasPrefix(dest, spoilerScheme):
-				a.spoilers[key+"#"+strings.TrimPrefix(dest, spoilerScheme)] = true
+				a.spoilers.Add(key + "#" + strings.TrimPrefix(dest, spoilerScheme))
 			case strings.HasPrefix(dest, "/"):
 				a.router.Push(dest)
 			default:

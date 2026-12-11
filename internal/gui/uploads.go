@@ -12,9 +12,11 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
+	"github.com/mudkipme/maibooru/internal/settings"
 )
 
 type uploadState int
@@ -32,18 +34,21 @@ const (
 
 // upload is a file, a link or a picture to make a post of.
 type upload struct {
-	id      int
-	path    string
-	url     string
-	temp    bool // path is a file the app made, deleted once done
-	name    string
-	size    int64
-	preview ui.ImageSource
+	id   int
+	path string
+	url  string
+	temp bool // path is a file the app made, deleted once done
+	name string
+	size int64
 
-	tags     []string
-	tc       completer
-	safety   int // -1 for the queue's
-	source   string
+	tags   *ui.Signal[[]string]
+	tc     *completer
+	safety *ui.Signal[int] // -1 for the queue's
+	source *ui.Signal[string]
+
+	// rev changes as what follows does, for the views to follow it.
+	rev      *ui.Signal[int]
+	preview  ui.ImageSource
 	state    uploadState
 	progress float64
 	exact    *oxibooru.Post
@@ -61,8 +66,28 @@ type upload struct {
 type lookalike struct {
 	post     oxibooru.Post
 	distance float64
-	copyTags bool
-	relate   bool
+	copyTags *ui.Signal[bool]
+	relate   *ui.Signal[bool]
+}
+
+func newUpload(it upload) *upload {
+	it.tags = ui.NewSignalFunc[[]string](nil, slices.Equal)
+	it.tc = newCompleter()
+	it.safety = ui.NewSignal(-1)
+	if it.source == nil {
+		it.source = ui.NewSignal("")
+	}
+	it.rev = ui.NewSignal(0)
+	return &it
+}
+
+// changed tells the views the upload changed.
+func (it *upload) changed() { it.rev.Set(it.rev.Peek() + 1) }
+
+// status returns the upload's state, followed by a binding reading it.
+func (it *upload) status() uploadState {
+	it.rev.Get()
+	return it.state
 }
 
 // inFlight reports whether an upload is on its way.
@@ -70,31 +95,57 @@ func (it *upload) inFlight() bool {
 	return it.state == upSending || it.state == upChecking || it.state == upCreating
 }
 
+// pending reports whether an upload waits to be uploaded.
+func (it *upload) pending() bool {
+	return it.state == upQueued || it.state == upFailed || it.state == upReview
+}
+
 // uploads is the queue of uploads, and what they share.
 type uploads struct {
 	app     *App
 	profile string
-	items   []*upload
+	items   *ui.Signal[[]*upload]
 	next    int
 
-	tags      []string
-	tc        completer
-	safety    int
-	source    string
-	pool      int64
-	poolName  string
-	anonymous bool
-	running   bool
+	tags      *ui.Signal[[]string]
+	tc        *completer
+	safety    *ui.Signal[int]
+	source    *ui.Signal[string]
+	pool      *ui.Signal[int64]
+	poolName  *ui.Signal[string]
+	anonymous *ui.Signal[bool]
+	running   *ui.Signal[bool]
 	created   []int64
-	selected  int
-	list      ui.ListState
-	tagsTyped string
-	poolFind  completer
-	poolOpen  bool
+	selected  *ui.Signal[int]
+	poolFind  *completer
+	poolOpen  *ui.Signal[bool]
 	fresh     bool
 	paused    bool
-	linkOpen  bool
-	link      string
+	linkOpen  *ui.Signal[bool]
+	link      *ui.Signal[string]
+}
+
+func newUploads(a *App, profile string) *uploads {
+	poolFind := newCompleter()
+	poolFind.pools = true
+	return &uploads{
+		app:       a,
+		profile:   profile,
+		items:     ui.NewSignalFunc[[]*upload](nil, nil),
+		tags:      ui.NewSignalFunc[[]string](nil, slices.Equal),
+		tc:        newCompleter(),
+		safety:    ui.NewSignal(0),
+		source:    ui.NewSignal(""),
+		pool:      ui.NewSignal[int64](0),
+		poolName:  ui.NewSignal(""),
+		anonymous: ui.NewSignal(false),
+		running:   ui.NewSignal(false),
+		selected:  ui.NewSignal(0),
+		poolFind:  poolFind,
+		poolOpen:  ui.NewSignal(false),
+		linkOpen:  ui.NewSignal(false),
+		link:      ui.NewSignal(""),
+	}
 }
 
 var mediaExts = []string{".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".gif", ".webp", ".bmp", ".avif", ".jxl",
@@ -104,10 +155,12 @@ func isMedia(path string) bool {
 	return slices.Contains(mediaExts, strings.ToLower(filepath.Ext(path)))
 }
 
+// pendingCount returns how many uploads wait, followed by a binding
+// reading it.
 func (u *uploads) pendingCount() int {
 	n := 0
-	for _, it := range u.items {
-		if it.state < upDone || it.state == upFailed {
+	for _, it := range u.items.Get() {
+		if st := it.status(); st < upDone || st == upFailed {
 			n++
 		}
 	}
@@ -118,33 +171,41 @@ func (u *uploads) pendingCount() int {
 // for a new batch in place of the last one's, else where the queue has
 // none yet.
 func (u *uploads) defaults(tags []string, pool int64) {
-	if u.running {
+	if u.running.Peek() {
 		return
 	}
 	if u.fresh {
 		u.fresh = false
-		u.tags, u.pool, u.poolName, u.source = nil, 0, "", ""
+		u.tags.Set(nil)
+		u.pool.Set(0)
+		u.poolName.Set("")
+		u.source.Set("")
 	}
-	if len(u.tags) == 0 {
-		u.tags = slices.Clone(tags)
+	if len(u.tags.Peek()) == 0 {
+		u.tags.Set(slices.Clone(tags))
 	}
-	if pool != 0 && u.pool == 0 {
-		u.pool = pool
-		u.poolName = "#" + strconv.FormatInt(pool, 10)
+	if pool != 0 && u.pool.Peek() == 0 {
+		u.pool.Set(pool)
+		name := "#" + strconv.FormatInt(pool, 10)
 		if p := u.app.pools.find(pool); p != nil {
-			u.poolName = p.Name()
+			name = p.Name()
 		}
+		u.poolName.Set(name)
 	}
 }
 
 func (u *uploads) add(it *upload) {
-	if u.pendingCount() == 0 && len(u.items) > 0 {
+	items := u.items.Peek()
+	if len(items) > 0 && !slices.ContainsFunc(items, func(it *upload) bool { return it.state < upDone || it.state == upFailed }) {
 		// What was there is done: this starts a new batch.
 		u.fresh = true
 	}
 	u.next++
-	it.id, it.safety = u.next, -1
-	u.items = append(u.items, it)
+	it.id = u.next
+	u.items.Set(append(slices.Clone(items), it))
+	if len(items) == 0 {
+		u.selected.Set(it.id)
+	}
 }
 
 // addFiles queues files, and the media in folders.
@@ -166,10 +227,10 @@ func (u *uploads) addFiles(paths []string) {
 			u.addFiles(inner)
 			continue
 		}
-		if slices.ContainsFunc(u.items, func(it *upload) bool { return it.path == path && it.state != upDone }) {
+		if slices.ContainsFunc(u.items.Peek(), func(it *upload) bool { return it.path == path && it.state != upDone }) {
 			continue
 		}
-		it := &upload{path: path, name: filepath.Base(path), size: info.Size()}
+		it := newUpload(upload{path: path, name: filepath.Base(path), size: info.Size()})
 		u.add(it)
 		u.makePreview(it)
 	}
@@ -178,14 +239,14 @@ func (u *uploads) addFiles(paths []string) {
 // addURLs queues links, for the server to download.
 func (u *uploads) addURLs(urls []string) {
 	for _, raw := range urls {
-		if slices.ContainsFunc(u.items, func(it *upload) bool { return it.url == raw && it.state != upDone }) {
+		if slices.ContainsFunc(u.items.Peek(), func(it *upload) bool { return it.url == raw && it.state != upDone }) {
 			continue
 		}
 		name := raw
 		if i := strings.LastIndexByte(strings.TrimRight(raw, "/"), '/'); i >= 0 {
 			name = raw[i+1:]
 		}
-		u.add(&upload{url: raw, name: name, size: -1, source: raw})
+		u.add(newUpload(upload{url: raw, name: name, size: -1, source: ui.NewSignal(raw)}))
 	}
 }
 
@@ -202,7 +263,7 @@ func (u *uploads) addImage(png []byte) {
 		u.app.fail(err)
 		return
 	}
-	it := &upload{path: f.Name(), temp: true, name: "Pasted picture.png", size: int64(len(png))}
+	it := newUpload(upload{path: f.Name(), temp: true, name: "Pasted picture.png", size: int64(len(png))})
 	u.add(it)
 	u.makePreview(it)
 }
@@ -227,43 +288,48 @@ func (u *uploads) makePreview(it *upload) {
 		if err != nil {
 			return
 		}
-		u.app.post(func() { it.preview = bm })
+		u.app.post(func() {
+			it.preview = bm
+			it.changed()
+		})
 	}()
 }
 
 func (u *uploads) remove(id int) {
-	u.items = slices.DeleteFunc(u.items, func(it *upload) bool {
+	u.items.Set(slices.DeleteFunc(slices.Clone(u.items.Peek()), func(it *upload) bool {
 		if it.id == id && it.temp {
 			os.Remove(it.path)
 		}
 		return it.id == id
-	})
+	}))
 }
 
 func (u *uploads) clearFinished() {
-	u.items = slices.DeleteFunc(u.items, func(it *upload) bool {
+	u.items.Set(slices.DeleteFunc(slices.Clone(u.items.Peek()), func(it *upload) bool {
 		done := it.state == upDone || it.state == upDuplicate
 		if done && it.temp {
 			os.Remove(it.path)
 		}
 		return done
-	})
+	}))
 }
 
 // start uploads the queue, two at a time.
 func (u *uploads) start() {
-	if u.running {
+	if u.running.Peek() {
 		return
 	}
-	for _, it := range u.items {
+	for _, it := range u.items.Peek() {
 		switch it.state {
 		case upFailed:
 			it.state, it.err, it.progress = upQueued, nil, 0
 		case upReview:
 			it.state, it.reviewed, it.progress = upQueued, true, 0
 		}
+		it.changed()
 	}
-	u.running, u.paused = true, false
+	u.running.Set(true)
+	u.paused = false
 	u.created = nil
 	for range 2 {
 		u.pump()
@@ -273,44 +339,51 @@ func (u *uploads) start() {
 // pump starts the next upload queued, or finishes the queue.
 func (u *uploads) pump() {
 	a := u.app
-	i := slices.IndexFunc(u.items, func(it *upload) bool { return it.state == upQueued })
+	items := u.items.Peek()
+	i := slices.IndexFunc(items, func(it *upload) bool { return it.state == upQueued })
 	if i < 0 || u.paused {
-		if !slices.ContainsFunc(u.items, (*upload).inFlight) {
+		if !slices.ContainsFunc(items, (*upload).inFlight) {
 			u.finish()
 		}
 		return
 	}
-	it := u.items[i]
+	it := items[i]
 	it.state = upSending
-	tags := uniq(append(slices.Clone(u.tags), it.tags...))
-	safety := oxibooru.Safeties[max(0, u.safety)]
-	if it.safety >= 0 {
-		safety = oxibooru.Safeties[it.safety]
+	it.changed()
+	tags := uniq(append(slices.Clone(u.tags.Peek()), it.tags.Peek()...))
+	safety := oxibooru.Safeties[max(0, u.safety.Peek())]
+	if v := it.safety.Peek(); v >= 0 {
+		safety = oxibooru.Safeties[v]
 	}
-	if !a.sess.safetyEnabled() {
+	if !a.session().safetyEnabled() {
 		safety = oxibooru.Safe
 	}
-	source := strings.TrimSpace(cmp.Or(it.source, u.source))
-	anonymous := u.anonymous
-	keepDuplicates, askSimilar := a.s.KeepDuplicates, !a.s.UploadSimilar && !it.reviewed
+	source := strings.TrimSpace(cmp.Or(it.source.Peek(), u.source.Peek()))
+	anonymous := u.anonymous.Peek()
+	cfg := a.cfg.Peek()
+	keepDuplicates, askSimilar := cfg.KeepDuplicates, !cfg.UploadSimilar && !it.reviewed
 	var relations []int64
 	for _, l := range it.lookalikes {
-		if l.copyTags {
+		if l.copyTags.Peek() {
 			tags = uniq(append(tags, l.post.TagNames()...))
 		}
-		if l.relate {
+		if l.relate.Peek() {
 			relations = append(relations, l.post.ID)
 		}
 	}
 	path, rawURL := it.path, it.url
 	report := func(st uploadState, progress float64) {
-		a.post(func() { it.state, it.progress = st, progress })
+		a.post(func() {
+			it.state, it.progress = st, progress
+			it.changed()
+		})
 	}
 	type result struct {
 		post    *oxibooru.Post
 		exact   *oxibooru.Post
 		similar []oxibooru.SimilarPost
 	}
+	profile := a.session().profile.ID
 	async(a, func(ctx context.Context, c *oxibooru.Client) (result, error) {
 		var r result
 		f := oxibooru.PostFields{Tags: &tags, Safety: &safety}
@@ -366,12 +439,13 @@ func (u *uploads) pump() {
 		case err == errLookalikes:
 			it.state = upReview
 			it.lookalikes = nil
-			for _, s := range r.similar {
-				it.lookalikes = append(it.lookalikes, lookalike{post: s.Post, distance: s.Distance, relate: true})
+			for _, sp := range r.similar {
+				it.lookalikes = append(it.lookalikes, lookalike{post: sp.Post, distance: sp.Distance,
+					copyTags: ui.NewSignal(false), relate: ui.NewSignal(true)})
 			}
 		case err != nil:
 			it.state, it.err = upFailed, err
-			if !a.s.KeepGoingOnError {
+			if !a.cfg.Peek().KeepGoingOnError {
 				u.paused = true
 			}
 		case r.post == nil:
@@ -379,8 +453,9 @@ func (u *uploads) pump() {
 		default:
 			it.state, it.post = upDone, r.post
 			u.created = append(u.created, r.post.ID)
-			a.s.AddRecentTags(a.sess.profile.ID, tags...)
+			a.cfg.Update(func(st *settings.Settings) { st.AddRecentTags(profile, tags...) })
 		}
+		it.changed()
 		u.pump()
 	})
 }
@@ -392,7 +467,7 @@ var errLookalikes = errors.New("posts look like it")
 // finish adds what was made to the pool chosen, and shows it.
 func (u *uploads) finish() {
 	a := u.app
-	u.running = false
+	u.running.Set(false)
 	a.save()
 	if u.paused {
 		a.toast("Uploads paused after an error")
@@ -402,8 +477,8 @@ func (u *uploads) finish() {
 	}
 	a.postsAdded()
 	n := len(u.created)
-	if u.pool != 0 {
-		created, pool := slices.Clone(u.created), u.pool
+	if pool := u.pool.Peek(); pool != 0 {
+		created := slices.Clone(u.created)
 		async(a, func(ctx context.Context, c *oxibooru.Client) (*oxibooru.Pool, error) {
 			p, err := c.Pool(ctx, pool)
 			if err != nil {
@@ -420,242 +495,242 @@ func (u *uploads) finish() {
 		})
 	}
 	show := func() { a.router.Push(postsURL("")) }
-	a.pending = append(a.pending, ui.Toast{Title: "Uploaded " + pluralize(n, "post", "posts"), Action: "Show", OnAction: show})
-	if !a.active && a.opts.Desktop != nil {
-		a.opts.Desktop.Notify("Uploads finished", "Uploaded "+pluralize(n, "post", "posts")+" to "+cmpOr(a.sess.profile.Name, "the server"), show)
+	a.addToast(ui.Toast{Title: "Uploaded " + pluralize(n, "post", "posts"), Action: "Show", OnAction: show})
+	if a.opts.Desktop != nil && a.ctx != nil && !ui.Untrack(a.ctx.WindowActive().Get) {
+		a.opts.Desktop.Notify("Uploads finished", "Uploaded "+pluralize(n, "post", "posts")+" to "+cmpOr(a.session().profile.Name, "the server"), show)
 	}
 }
 
-func (a *App) uploadsView(c *ui.Context) {
-	u := &a.up
-	t := c.Theme()
-	a.linkView(c)
-	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-				ui.Text(c, "Uploads").FontSize(16).Bold()
-				ui.Text(c, pluralize(len(u.items), "file", "files")).TextColor(t.TextMuted)
-				ui.Spacer(c)
-				if toolButton(c.Key("add"), iconPlus, "Add Files…").Clicked() {
-					a.chooseUploads()
-				}
-				if toolButton(c.Key("link"), iconLink, "Add Link…").Clicked() {
-					u.linkOpen, u.link = true, ""
-				}
-				if ui.Button(c, "Clear Finished").Disabled(!slices.ContainsFunc(u.items, func(it *upload) bool {
-					return it.state == upDone || it.state == upDuplicate
-				})).Clicked() {
-					u.clearFinished()
-				}
-			})
-			if len(u.items) == 0 {
-				ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
-					ui.Icon(c, iconUpload).FontSize(44).TextColor(t.TextMuted)
-					ui.Text(c, "Drop files or folders here").FontSize(18).Bold()
-					ui.Text(c, "or links and pictures from a browser, or paste them with Ctrl+V").TextColor(t.TextMuted)
-					if ui.PrimaryButton(c, "Choose Files…").Clicked() {
-						a.chooseUploads()
-					}
+func (a *App) uploadsView() {
+	u := a.up
+	a.linkView()
+	ui.Row().Style(fill, s.Align(s.Stretch)).Children(func() {
+		ui.Column().Style(grow, s.MinWidth(0)).Children(func() {
+			ui.Row().Style(s.Padding(10, 14), s.Gap(8), s.Align(s.Center), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border)).Children(func() {
+				ui.Text("Uploads").Style(s.FontSize(16), bold)
+				ui.Text(func() string { return pluralize(len(u.items.Get()), "file", "files") }).Style(muted)
+				ui.Spacer()
+				toolButton(iconPlus, "Add Files…", "Add Files…").OnClick(a.chooseUploads)
+				toolButton(iconLink, "Add Link…", "Add Link…").OnClick(func() {
+					u.link.Set("")
+					u.linkOpen.Set(true)
 				})
-				return
-			}
-			u.list.Selected = &u.selected
-			ui.List(c.Key("queue"), &u.list, len(u.items), func(i int) {
-				a.uploadRow(c, u.items[i], i == u.selected)
-			}).Grow(1).Label("Files to upload")
+				ui.Button("Clear Finished").Disabled(func() bool {
+					return !slices.ContainsFunc(u.items.Get(), func(it *upload) bool {
+						st := it.status()
+						return st == upDone || st == upDuplicate
+					})
+				}).OnClick(u.clearFinished)
+			})
+			ui.Show(func() bool { return len(u.items.Get()) == 0 }, func() {
+				ui.Column().Style(grow, s.Width(s.Fill), centered, s.Gap(10)).Children(func() {
+					ui.Icon(iconUpload).Style(s.FontSize(44), muted)
+					ui.Text("Drop files or folders here").Style(s.FontSize(18), bold)
+					ui.Text("or links and pictures from a browser, or paste them with Ctrl+V").Style(muted)
+					ui.PrimaryButton("Choose Files…").OnClick(a.chooseUploads)
+				})
+			}, func() {
+				ui.List(u.items, func(it *upload) int { return it.id }, func(it *upload, r ui.ListRow) {
+					a.uploadRow(it, r.Selected)
+				}).Select(u.selected).RowLabel(func(it *upload) string { return it.name }).Label("Files to upload").Style(grow, s.Width(s.Fill))
+			})
 		})
-		ui.Box(c).Width(1).Background(t.Border)
-		ui.Scroll(c.Key("upopts")).Width(340).Shrink(0).Children(func() {
-			ui.Column(c).Padding(14).Gap(14).Children(func() { a.uploadOptions(c) })
+		ui.ScrollView().Style(s.Width(340), noShrink, s.BorderWidth(s.Pad(0, 0, 0, 1)), s.BorderColor(s.Palette.Border)).Children(func() {
+			ui.Column().Style(s.Padding(14), s.Gap(14)).Children(a.uploadOptions)
 		})
 	})
 }
 
 // linkView asks for the address of a file the server downloads.
-func (a *App) linkView(c *ui.Context) {
-	u := &a.up
-	if !u.linkOpen {
-		return
-	}
-	ui.Modal(c, &u.linkOpen, func() {
-		ui.Text(c, "Add a Link").FontSize(16).Bold()
-		ui.Text(c, "The server downloads what it points to, as a picture, a video, or a page its downloader knows.").
-			TextColor(c.Theme().TextMuted).MaxWidth(400)
-		in := ui.TextInput(c.Key("url"), &u.link).Placeholder("https://").Label("Address").AutoFocus().Width(400)
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "Cancel").Clicked() {
-				u.linkOpen = false
+func (a *App) linkView() {
+	u := a.up
+	ui.Dialog(u.linkOpen, func(ui.Element) {
+		ok := func() bool {
+			l := u.link.Get()
+			return strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://")
+		}
+		add := func() {
+			if ui.Untrack(ok) {
+				u.addURLs(strings.Fields(u.link.Peek()))
+				u.linkOpen.Set(false)
 			}
-			ok := strings.HasPrefix(u.link, "http://") || strings.HasPrefix(u.link, "https://")
-			if (ui.PrimaryButton(c, "Add").Disabled(!ok).Clicked() || in.Submitted()) && ok {
-				u.addURLs(strings.Fields(u.link))
-				u.linkOpen = false
-			}
+		}
+		ui.Text("Add a Link").Style(s.FontSize(16), bold)
+		ui.Text("The server downloads what it points to, as a picture, a video, or a page its downloader knows.").
+			Style(muted, s.MaxWidth(400))
+		ui.TextInput(u.link).Placeholder("https://").OnSubmit(add).AutoFocus().Label("Address").Style(s.Width(400))
+		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+			ui.Button("Cancel").OnClick(func() { u.linkOpen.Set(false) })
+			ui.PrimaryButton("Add").Disabled(func() bool { return !ok() }).OnClick(add)
 		})
 	})
 }
 
-func (a *App) uploadRow(c *ui.Context, it *upload, chosen bool) {
-	t := c.Theme()
-	muted, warn, danger, ok := t.TextMuted, t.Warning, t.Danger, t.Success
-	if chosen {
-		muted = t.AccentText.Alpha(0.75)
-		warn, danger, ok = t.AccentText, t.AccentText, t.AccentText
-	}
-	u := &a.up
-	ui.Row(c.Key(it.id)).Padding(8, 14).Gap(12).AlignItems(ui.Center).Children(func() {
-		ui.Box(c).Size(56, 56).Radius(t.Radius).Clip().Background(t.Surface).Center().Shrink(0).Children(func() {
-			switch {
-			case it.preview != nil:
-				ui.Image(c, it.preview).Fill().Fit(ui.Cover)
-			case it.post != nil:
-				netimage.Image(c, a.sess.client.DataURL(it.post.ThumbnailURL), netimage.Options{MaxSide: 160}).Fill()
-			case it.url != "":
-				ui.Icon(c, iconLink).FontSize(20).TextColor(muted)
-			default:
-				ic := iconFile
-				switch strings.ToLower(filepath.Ext(it.name)) {
-				case ".mp4", ".m4v", ".mov", ".webm":
-					ic = iconVideo
-				}
-				ui.Icon(c, ic).FontSize(20).TextColor(muted)
+func (a *App) uploadRow(it *upload, chosen func() bool) {
+	sess := a.session()
+	u := a.up
+	tint := func(color s.Color) s.Attr {
+		return s.TextColor(func() s.Color {
+			if chosen() {
+				return s.Palette.AccentText
 			}
+			return color
 		})
-		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-			ui.Text(c, it.name).SingleLine().TruncateMiddle()
-			meta := it.url
-			if it.size >= 0 {
-				meta = formatBytes(it.size)
-			}
-			if len(it.tags) > 0 || it.safety >= 0 || it.source != "" && it.url == "" {
-				meta += " · own details"
-			}
-			switch it.state {
-			case upSending:
-				ui.Progress(c, it.progress).Width(200)
-			case upChecking:
-				meta = "Looking for duplicates…"
-			case upCreating:
-				meta = "Making the post…"
-			case upFailed:
-				meta = it.err.Error()
-			case upReview:
-				meta = "Posts there look like it. Choose what it takes from them, then upload again."
-			}
-			color := muted
-			if it.state == upFailed {
-				color = danger
-			}
-			if it.state != upSending {
-				ui.Text(c, meta).FontSize(12).TextColor(color).MaxLines(2)
-			}
-			if it.state == upDuplicate && it.exact != nil {
-				id := it.exact.ID
-				ui.Row(c).Gap(6).Children(func() {
-					ui.Text(c, "Already there:").FontSize(12).TextColor(warn)
-					ui.Link(c, "post "+strconv.FormatInt(id, 10), "/post/"+strconv.FormatInt(id, 10)).FontSize(12)
-				})
-			}
-			if it.state == upReview {
-				ui.Row(c).Wrap().Gap(10).PaddingY(4).Children(func() {
-					for i := range it.lookalikes {
-						l := &it.lookalikes[i]
-						ui.Row(c.Key(l.post.ID)).Gap(8).Padding(6).Radius(t.Radius).Border(1, t.Border).Background(t.Background).Children(func() {
-							b := ui.ButtonBase(c.Key("open")).Size(56, 56).Radius(t.Radius).Clip().Label("Post " + strconv.FormatInt(l.post.ID, 10))
-							b.Children(func() {
-								netimage.Image(c, a.sess.client.DataURL(l.post.ThumbnailURL), netimage.Options{MaxSide: 160}).Fill()
-							})
-							if b.Clicked() {
-								a.openPost(nil, l.post.ID)
-							}
-							ui.Column(c).Gap(2).Children(func() {
-								ui.Text(c, fmt.Sprintf("#%d · %d%% alike", l.post.ID, int((1-l.distance)*100))).FontSize(12).TextColor(t.Text)
-								ui.Checkbox(c.Key("tags"), &l.copyTags, "Copy tags")
-								ui.Checkbox(c.Key("rel"), &l.relate, "Add relation")
-							})
-						})
+	}
+	ui.Row().Style(s.Padding(8, 14), s.Gap(12), s.Align(s.Center)).Children(func() {
+		ui.Box().Style(s.Size(56), s.Radius(radius), s.Overflow(s.Clip), s.Background(s.Palette.Surface), centered, noShrink).Children(func() {
+			ui.Dynamic(func() {
+				it.rev.Get()
+				switch {
+				case it.preview != nil:
+					ui.Image(func() ui.ImageSource { return it.preview }).Fit(ui.Cover).Style(fill)
+				case it.post != nil:
+					netimage.Image(sess.client.DataURL(it.post.ThumbnailURL), netimage.Options{MaxSide: 160}).Style(fill)
+				case it.url != "":
+					ui.Icon(iconLink).Style(s.FontSize(20), tint(s.Palette.TextMuted))
+				default:
+					ic := iconFile
+					switch strings.ToLower(filepath.Ext(it.name)) {
+					case ".mp4", ".m4v", ".mov", ".webm":
+						ic = iconVideo
 					}
-				})
-			} else if len(it.similar) > 0 && it.state != upDuplicate {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "Looks like").FontSize(12).TextColor(muted)
-					for i, sp := range it.similar {
-						if i >= 4 {
-							break
+					ui.Icon(ic).Style(s.FontSize(20), tint(s.Palette.TextMuted))
+				}
+			})
+		})
+		ui.Column().Style(grow, s.MinWidth(0), s.Gap(3)).Children(func() {
+			ui.Text(it.name).TruncateMiddle().Style(oneLine)
+			ui.Dynamic(func() {
+				st := it.status()
+				meta := it.url
+				if it.size >= 0 {
+					meta = formatBytes(it.size)
+				}
+				if len(it.tags.Get()) > 0 || it.safety.Get() >= 0 || it.source.Get() != "" && it.url == "" {
+					meta += " · own details"
+				}
+				switch st {
+				case upSending:
+					ui.ProgressBar(it.progress).Style(s.Width(200))
+				case upChecking:
+					meta = "Looking for duplicates…"
+				case upCreating:
+					meta = "Making the post…"
+				case upFailed:
+					meta = it.err.Error()
+				case upReview:
+					meta = "Posts there look like it. Choose what it takes from them, then upload again."
+				}
+				color := s.Palette.TextMuted
+				if st == upFailed {
+					color = s.Palette.Danger
+				}
+				if st != upSending {
+					ui.Text(meta).Style(small, tint(color), s.MaxLines(2))
+				}
+				if st == upDuplicate && it.exact != nil {
+					id := it.exact.ID
+					ui.Row().Style(s.Gap(6)).Children(func() {
+						ui.Text("Already there:").Style(small, tint(s.Palette.Warning))
+						ui.Link("post "+strconv.FormatInt(id, 10), "").Style(small).OnClick(func() { a.openPost(nil, id) })
+					})
+				}
+				if st == upReview {
+					ui.Row().Style(s.Wrap(true), s.Gap(10), s.Padding(4, 0)).Children(func() {
+						for _, l := range it.lookalikes {
+							ui.Row().Style(s.Gap(8), s.Padding(6), s.Radius(radius), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+								s.Background(s.Palette.Background), s.TextColor(s.Palette.Text)).Children(func() {
+								ui.ButtonBase().Label("Post "+strconv.FormatInt(l.post.ID, 10)).Style(s.Size(56), s.Radius(radius), s.Overflow(s.Clip)).
+									OnClick(func() { a.openPost(nil, l.post.ID) }).Children(func() {
+									netimage.Image(sess.client.DataURL(l.post.ThumbnailURL), netimage.Options{MaxSide: 160}).Style(fill)
+								})
+								ui.Column().Style(s.Gap(2)).Children(func() {
+									ui.Text(fmt.Sprintf("#%d · %d%% alike", l.post.ID, int((1-l.distance)*100))).Style(small)
+									ui.Checkbox(l.copyTags, "Copy tags")
+									ui.Checkbox(l.relate, "Add relation")
+								})
+							})
 						}
-						ui.Link(c.Key(sp.Post.ID), fmt.Sprintf("#%d (%d%%)", sp.Post.ID, int((1-sp.Distance)*100)), "/post/"+strconv.FormatInt(sp.Post.ID, 10)).FontSize(12)
-					}
-				})
+					})
+				} else if len(it.similar) > 0 && st != upDuplicate {
+					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+						ui.Text("Looks like").Style(small, tint(s.Palette.TextMuted))
+						for i, sp := range it.similar {
+							if i >= 4 {
+								break
+							}
+							ui.Link(fmt.Sprintf("#%d (%d%%)", sp.Post.ID, int((1-sp.Distance)*100)), "").Style(small).
+								OnClick(func() { a.openPost(nil, sp.Post.ID) })
+						}
+					})
+				}
+			})
+		})
+		ui.DynamicOn(it.status, func(st uploadState) {
+			switch st {
+			case upDone:
+				ui.Icon(iconCheck).Style(tint(s.Palette.Success))
+				if it.post != nil {
+					id := it.post.ID
+					ui.Button("Open").OnClick(func() { a.openPost(nil, id) })
+				}
+			case upDuplicate:
+				ui.Icon(iconAlert).Style(tint(s.Palette.Warning))
+			case upSending, upChecking, upCreating:
+				ui.Spinner()
+			default:
+				iconButton(iconClose, "Remove "+it.name).Tooltip("Remove").OnClick(func() { u.remove(it.id) })
 			}
 		})
-		switch it.state {
-		case upDone:
-			ui.Icon(c, iconCheck).TextColor(ok)
-			if it.post != nil {
-				id := it.post.ID
-				if ui.Button(c.Key("open"), "Open").Clicked() {
-					a.openPost(nil, id)
-				}
-			}
-		case upDuplicate:
-			ui.Icon(c, iconAlert).TextColor(warn)
-		case upSending, upChecking, upCreating:
-			ui.Spinner(c)
-		default:
-			id := it.id
-			if iconButton(c.Key("rm"), iconClose, "Remove "+it.name).Tooltip("Remove").Clicked() {
-				u.remove(id)
-			}
-		}
 	})
 }
 
-func (a *App) uploadOptions(c *ui.Context) {
-	u := &a.up
-	t := c.Theme()
-	s := a.sess
-	pending := 0
-	for _, it := range u.items {
-		if it.state == upQueued || it.state == upFailed || it.state == upReview {
-			pending++
+func (a *App) uploadOptions() {
+	u := a.up
+	sess := a.session()
+	pending := func() int {
+		n := 0
+		for _, it := range u.items.Get() {
+			it.status()
+			if it.pending() {
+				n++
+			}
 		}
+		return n
 	}
-	ui.Text(c, "For every file").FontSize(16).Bold()
-	section(c, "Tags", func() {
-		a.tagField(c, &u.tags, &u.tc, "Tags of every file")
+	ui.Text("For every file").Style(s.FontSize(16), bold)
+	section("Tags", func() {
+		a.tagField(u.tags, u.tc, "Tags of every file")
 	})
-	if s.safetyEnabled() {
-		section(c, "Safety", func() {
-			ui.Segmented(c.Key("safety"), &u.safety, "Safe", "Sketchy", "Unsafe").Label("Safety").FillWidth()
+	if sess.safetyEnabled() {
+		section("Safety", func() {
+			ui.Segmented(u.safety, "Safe", "Sketchy", "Unsafe").FillEqually().Label("Safety")
 		})
 	}
-	section(c, "Source", func() {
-		ui.TextInput(c.Key("source"), &u.source).Placeholder("Where they come from").Label("Source")
+	section("Source", func() {
+		ui.TextInput(u.source).Placeholder("Where they come from").Label("Source")
 	})
-	section(c, "Pool", func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if u.pool == 0 {
-				ui.Text(c, "None").TextColor(t.TextMuted).Grow(1)
-			} else {
-				ui.Icon(c, iconLayers).TextColor(t.TextMuted)
-				ui.Text(c, u.poolName).Grow(1).SingleLine()
-				if iconButton(c.Key("nopool"), iconClose, "No pool").Clicked() {
-					u.pool, u.poolName = 0, ""
-				}
-			}
-			choose := ui.Button(c.Key("choosepool"), "Choose…")
-			if choose.Clicked() {
-				u.poolOpen = !u.poolOpen
-			}
-			u.poolFind.pools = true
-			ui.Popover(c, choose, &u.poolOpen, func() {
-				in := ui.SearchField(c.Key("findpool"), &u.poolFind.Query).Placeholder("Find a pool").Label("Find a pool").AutoFocus().Width(260)
-				u.poolFind.update(a, c, in.Changed())
-				for _, p := range u.poolFind.found {
-					if ui.Button(c.Key(p.Name()), p.Name()).FillWidth().Clicked() {
-						u.poolName = p.Name()
-						u.poolOpen = false
-						name := p.Name()
+	section("Pool", func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Show(func() bool { return u.pool.Get() == 0 }, func() {
+				ui.Text("None").Style(muted, grow)
+			}, func() {
+				ui.Icon(iconLayers).Style(muted)
+				ui.Text(u.poolName.Get).Style(grow, oneLine)
+				iconButton(iconClose, "No pool").OnClick(func() {
+					u.pool.Set(0)
+					u.poolName.Set("")
+				})
+			})
+			choose := ui.Button("Choose…").OnClick(func() { u.poolOpen.Set(!u.poolOpen.Peek()) })
+			ui.Popover(choose, u.poolOpen, func(ui.Element) {
+				u.poolFind.follow(a)
+				ui.TextInput(u.poolFind.query).Placeholder("Find a pool").Search().AutoFocus().Label("Find a pool").Style(s.Width(260))
+				ui.For(u.poolFind.found, func(p oxibooru.MicroTag) string { return p.Name() }, func(p oxibooru.MicroTag) {
+					name := p.Name()
+					ui.Button(name).Style(s.Width(s.Fill)).OnClick(func() {
+						u.poolName.Set(name)
+						u.poolOpen.Set(false)
 						async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.Pool, error) {
 							page, err := cl.Pools(ctx, oxibooru.Search{Query: "name:" + oxibooru.Escape(name), Limit: 1, Fields: []string{"id", "names"}})
 							if err != nil || len(page.Results) == 0 {
@@ -667,54 +742,62 @@ func (a *App) uploadOptions(c *ui.Context) {
 								a.fail(err)
 								return
 							}
-							u.pool = p.ID
+							u.pool.Set(p.ID)
 						})
-					}
-				}
+					})
+				})
 			})
 		})
 	})
-	if s.can("post_create_anonymous") {
-		ui.Checkbox(c.Key("anon"), &u.anonymous, "Upload anonymously")
+	if sess.can("post_create_anonymous") {
+		ui.Checkbox(u.anonymous, "Upload anonymously")
 	}
-	ui.Checkbox(c.Key("dups"), &a.s.KeepDuplicates, "Upload files the server has already")
-	ui.Checkbox(c.Key("similar"), &a.s.UploadSimilar, "Upload files like posts there without asking")
-	ui.Checkbox(c.Key("errors"), &a.s.KeepGoingOnError, "Keep going after an error")
+	ui.Checkbox(a.settingBool(func(st *settings.Settings) *bool { return &st.KeepDuplicates }), "Upload files the server has already")
+	ui.Checkbox(a.settingBool(func(st *settings.Settings) *bool { return &st.UploadSimilar }), "Upload files like posts there without asking")
+	ui.Checkbox(a.settingBool(func(st *settings.Settings) *bool { return &st.KeepGoingOnError }), "Keep going after an error")
 
-	label := "Upload"
-	if pending > 0 {
-		label = "Upload " + pluralize(pending, "File", "Files")
-	}
-	if ui.PrimaryButton(c.Key("go"), label).Disabled(pending == 0 || u.running || !s.can("post_create")).FillWidth().Clicked() {
+	ui.PrimaryButton(func() string {
+		if n := pending(); n > 0 {
+			return "Upload " + pluralize(n, "File", "Files")
+		}
+		return "Upload"
+	}).Disabled(func() bool { return pending() == 0 || u.running.Get() || !sess.can("post_create") }).Style(s.Width(s.Fill)).OnClick(func() {
 		a.save()
 		u.start()
-	}
-	if u.running {
-		ui.Row(c).Gap(8).Children(func() {
-			ui.Spinner(c)
-			ui.Text(c, "Uploading…").TextColor(t.TextMuted)
+	})
+	ui.Show(u.running, func() {
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			ui.Spinner()
+			ui.Text("Uploading…").Style(muted)
 		})
-	}
+	})
 
-	if u.selected >= 0 && u.selected < len(u.items) {
-		it := u.items[u.selected]
-		if it.state == upQueued || it.state == upFailed || it.state == upReview {
-			ui.Divider(c)
-			ui.Text(c, "For "+it.name).FontSize(16).Bold().MaxLines(2)
-			section(c, "Its Own Tags", func() {
-				a.tagField(c.Key(it.id), &it.tags, &it.tc, "Tags of this file")
-			})
-			if s.safetyEnabled() {
-				section(c, "Its Safety", func() {
-					i := it.safety + 1
-					if ui.Segmented(c.Key("itsafety"), &i, "Same", "Safe", "Sketchy", "Unsafe").Label("Safety of this file").FillWidth().Changed() {
-						it.safety = i - 1
-					}
-				})
+	ui.DynamicOn(func() *upload {
+		id := u.selected.Get()
+		for _, it := range u.items.Get() {
+			if it.id == id && func() bool { it.status(); return it.pending() }() {
+				return it
 			}
-			section(c, "Its Source", func() {
-				ui.TextInput(c.Key("itsource"), &it.source).Placeholder("Same as every file").Label("Source of this file")
+		}
+		return nil
+	}, func(it *upload) {
+		if it == nil {
+			return
+		}
+		ui.Divider()
+		ui.Text("For "+it.name).Style(s.FontSize(16), bold, s.MaxLines(2))
+		section("Its Own Tags", func() {
+			a.tagField(it.tags, it.tc, "Tags of this file")
+		})
+		if sess.safetyEnabled() {
+			section("Its Safety", func() {
+				i := ui.NewSignal(it.safety.Peek() + 1)
+				ui.Watch(i.Get, func(v, _ int) { it.safety.Set(v - 1) })
+				ui.Segmented(i, "Same", "Safe", "Sketchy", "Unsafe").FillEqually().Label("Safety of this file")
 			})
 		}
-	}
+		section("Its Source", func() {
+			ui.TextInput(it.source).Placeholder("Same as every file").Label("Source of this file")
+		})
+	})
 }

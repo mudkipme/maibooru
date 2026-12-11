@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
 )
@@ -28,8 +29,8 @@ type filterEnv struct {
 }
 
 func (a *App) filterEnv() filterEnv {
-	s := a.sess
-	return filterEnv{now: time.Now(), szuru: s.info != nil && s.info.Config.Szurubooru(), safety: s.safetyEnabled(), signedIn: s.user != nil}
+	sess := a.session()
+	return filterEnv{now: time.Now(), szuru: sess.info != nil && sess.info.Config.Szurubooru(), safety: sess.safetyEnabled(), signedIn: sess.user.Get() != nil}
 }
 
 func fixedOptions(opts ...filterOption) func(filterEnv) []filterOption {
@@ -150,32 +151,28 @@ func filtersActive(q string) bool {
 
 // filterBar shows a button for each filter, each choosing its token in the
 // query.
-func (a *App) filterBar(c *ui.Context, q string) {
-	t := c.Theme()
+func (a *App) filterBar(q string) {
 	env := a.filterEnv()
-	ui.Row(c).Padding(4, 12).Gap(4).AlignItems(ui.Center).Wrap().BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+	ui.Row().Style(s.Padding(4, 12), s.Gap(4), s.Align(s.Center), s.Wrap(true), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border)).Children(func() {
 		for _, pf := range postFilters {
 			v, neg := pf.value(q)
-			b := menuButton(c.Key(pf.name), nil, pf.label(q, env), pf.name, func(m *ui.Menu) {
-				if m.Item("Any").Radio(v == "" && !neg).Chosen() {
-					a.router.Replace(postsURL(pf.set(q, "")))
-				}
+			b := menuButton(nil, func() string { return pf.label(q, env) }, pf.name, func(m *ui.Menu) {
+				m.Item("Any").Radio(v == "" && !neg).OnClick(func() { a.router.Replace(postsURL(pf.set(q, ""))) })
 				m.Separator()
 				for _, o := range pf.options(env) {
-					if m.Item(o.label).Radio(!neg && o.value == v).Chosen() {
-						a.router.Replace(postsURL(pf.set(q, o.value)))
-					}
+					m.Item(o.label).Radio(!neg && o.value == v).OnClick(func() { a.router.Replace(postsURL(pf.set(q, o.value))) })
 				}
 			})
-			on(b, v != "" || neg, c)
+			on(b, v != "" || neg)
 		}
 		if filtersActive(q) {
-			if toolButton(c.Key("clear"), nil, "Clear").Clicked() {
+			toolButton(nil, "Clear", "Clear").OnClick(func() {
+				q := q
 				for _, pf := range postFilters {
 					q = pf.set(q, "")
 				}
 				a.router.Replace(postsURL(q))
-			}
+			})
 		}
 	})
 }

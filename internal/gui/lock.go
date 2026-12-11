@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/mudkipme/maibooru/internal/settings"
 	"github.com/mudkipme/maibooru/internal/touchid"
 )
 
@@ -23,160 +25,202 @@ const (
 
 // lockState is the lock over the window, asking for the PIN or Touch ID.
 type lockState struct {
-	locked  bool
-	pin     string
-	err     string
-	touchID bool // Touch ID may unlock this time
-	asked   bool // Touch ID was asked for since the lock
-	busy    bool // Touch ID is asking
+	locked  *ui.Signal[bool]
+	pin     *ui.Signal[string]
+	err     *ui.Signal[string]
+	touchID bool             // Touch ID may unlock this time
+	asked   bool             // Touch ID was asked for since the lock
+	busy    *ui.Signal[bool] // Touch ID is asking
 	cancel  context.CancelFunc
+}
+
+func newLockState() lockState {
+	return lockState{locked: ui.NewSignal(false), pin: ui.NewSignal(""), err: ui.NewSignal(""), busy: ui.NewSignal(false)}
+}
+
+// reset locks or unlocks, forgetting what was typed.
+func (lk *lockState) reset(locked, touchID bool) {
+	if lk.cancel != nil {
+		lk.cancel()
+		lk.cancel = nil
+	}
+	lk.touchID, lk.asked = touchID, false
+	lk.pin.Set("")
+	lk.err.Set("")
+	lk.busy.Set(false)
+	lk.locked.Set(locked)
 }
 
 // pinSetup is the dialog choosing a PIN.
 type pinSetup struct {
-	open       bool
-	pin, again string
+	open       *ui.Signal[bool]
+	pin, again *ui.Signal[string]
+}
+
+func newPinSetup() pinSetup {
+	return pinSetup{open: ui.NewSignal(false), pin: ui.NewSignal(""), again: ui.NewSignal("")}
+}
+
+func (d *pinSetup) show() {
+	d.pin.Set("")
+	d.again.Set("")
+	d.open.Set(true)
 }
 
 // Lock locks the window, when the user chose a PIN.
 func (a *App) Lock() {
-	if a.s.PINHash == "" || a.lock.locked {
+	if a.cfg.Peek().PINHash == "" || a.lock.locked.Peek() {
 		return
 	}
-	a.lock = lockState{locked: true, touchID: a.touchIDReady()}
+	a.lock.reset(true, a.touchIDReady())
 	a.viewer.suspend()
 }
 
 // tryPIN unlocks the app with the PIN typed.
 func (a *App) tryPIN() {
-	if checkPIN(a.s.PINHash, a.lock.pin) {
+	if checkPIN(a.cfg.Peek().PINHash, a.lock.pin.Peek()) {
 		a.unlock()
 		return
 	}
-	a.lock.pin, a.lock.err = "", "Wrong PIN."
+	a.lock.pin.Set("")
+	a.lock.err.Set("Wrong PIN.")
 }
 
 func (a *App) unlock() {
-	if a.lock.cancel != nil {
-		a.lock.cancel()
-	}
-	a.lock = lockState{}
+	a.lock.reset(false, false)
 	a.viewer.resume(a)
 	a.flushWaiting()
 }
 
 // touchIDReady reports whether Touch ID may unlock the app now.
 func (a *App) touchIDReady() bool {
-	return a.s.TouchID && a.opts.TouchID != nil && a.opts.TouchID.Available()
+	return a.cfg.Peek().TouchID && a.opts.TouchID != nil && a.opts.TouchID.Available()
 }
 
 func (a *App) askTouchID() {
 	lk := &a.lock
 	ctx, cancel := context.WithCancel(context.Background())
-	lk.busy, lk.cancel, lk.err = true, cancel, ""
+	lk.cancel = cancel
+	lk.busy.Set(true)
+	lk.err.Set("")
 	go func() {
 		err := a.opts.TouchID.Authenticate(ctx, "unlock your library")
 		a.post(func() {
 			cancel()
-			if !lk.locked {
+			if !lk.locked.Peek() {
 				return
 			}
-			lk.busy, lk.cancel = false, nil
+			lk.busy.Set(false)
+			lk.cancel = nil
 			switch {
 			case err == nil:
 				a.unlock()
 			case errors.Is(err, touchid.ErrCanceled), errors.Is(err, context.Canceled):
 			case errors.Is(err, touchid.ErrFailed):
-				lk.err = "Touch ID didn't recognize you."
+				lk.err.Set("Touch ID didn't recognize you.")
 			default:
-				lk.err = err.Error()
+				lk.err.Set(err.Error())
 			}
 		})
 	}()
 }
 
-func (a *App) lockView(c *ui.Context) {
-	t := c.Theme()
+// digitsOnly keeps a PIN typed to its digits.
+func digitsOnly(pin *ui.Signal[string]) {
+	ui.Watch(pin.Get, func(v, _ string) {
+		if d := digits(v); d != v {
+			pin.Set(d)
+		}
+	})
+}
+
+func (a *App) lockView() {
 	lk := &a.lock
-	if lk.touchID && !lk.asked && c.WindowActive() {
-		lk.asked = true
-		a.askTouchID()
+	active := ui.Current().WindowActive()
+	ui.Watch(active.Get, func(on, _ bool) {
+		if on && lk.touchID && !lk.asked {
+			lk.asked = true
+			a.askTouchID()
+		}
+	})
+	digitsOnly(lk.pin)
+	ui.Watch(lk.pin.Get, func(string, string) { lk.err.Set("") })
+	bar := ui.Current().TitleBar()
+	ok := func() bool { return len(lk.pin.Get()) >= minPINLength }
+	unlock := func() {
+		if ui.Untrack(ok) {
+			a.tryPIN()
+		}
 	}
-	bar := c.TitleBar()
-	ui.Column(c).Fill().Children(func() {
-		ui.Box(c).Height(max(bar.Height, 0)).DragWindow()
-		ui.Column(c).Grow(1).Center().Children(func() {
-			ui.Column(c).Width(280).Gap(14).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, iconLock).FontSize(40).TextColor(t.Accent)
-				ui.Text(c, "Maibooru is locked").FontSize(20).Bold()
-				in := ui.TextInput(c.Key("pin"), &lk.pin).Placeholder("PIN").Label("PIN").Password().AutoFocus().FillWidth()
-				lk.pin = digits(lk.pin)
-				if in.Changed() {
-					lk.err = ""
+	ui.Column().Style(fill).Children(func() {
+		ui.Box().DragWindow().Style(noShrink, s.Height(func() float32 { return max(bar.Get().Height, 0) }))
+		ui.Column().Style(grow, centered).Children(func() {
+			ui.Column().Style(s.Width(280), s.Gap(14), s.Align(s.Center)).Children(func() {
+				ui.Icon(iconLock).Style(s.FontSize(40), s.TextColor(s.Palette.Accent))
+				ui.Text("Maibooru is locked").Style(s.FontSize(20), bold)
+				ui.TextInput(lk.pin).Placeholder("PIN").Password(true).OnSubmit(unlock).Label("PIN").AutoFocus().Style(s.Width(s.Fill))
+				ui.PrimaryButton("Unlock").Disabled(func() bool { return !ok() }).OnClick(unlock).Style(s.Width(s.Fill))
+				if lk.touchID {
+					ui.Button("Use Touch ID").Disabled(lk.busy.Get).OnClick(a.askTouchID).Style(s.Width(s.Fill))
 				}
-				ok := len(lk.pin) >= minPINLength
-				if (ui.PrimaryButton(c, "Unlock").Disabled(!ok).FillWidth().Clicked() || in.Submitted()) && ok {
-					a.tryPIN()
-				}
-				if lk.touchID && ui.Button(c, "Use Touch ID").Disabled(lk.busy).FillWidth().Clicked() {
-					a.askTouchID()
-				}
-				if lk.err != "" {
-					ui.Text(c, lk.err).FontSize(12).TextColor(t.Danger)
-				}
+				ui.Show(func() bool { return lk.err.Get() != "" }, func() {
+					ui.Text(lk.err.Get).Style(small, s.TextColor(s.Palette.Danger))
+				})
 			})
 		})
 	})
 }
 
 // lockSettings is the section of the settings choosing the PIN.
-func (a *App) lockSettings(c *ui.Context) (changed bool) {
-	s := a.s
-	on := s.PINHash != ""
-	if ui.Checkbox(c.Key("pin"), &on, "Ask for a PIN on opening and after the screen locks").Changed() {
-		if on {
-			a.pinSetup = pinSetup{open: true}
-		} else {
-			s.PINHash, s.TouchID = "", false
-			changed = true
+func (a *App) lockSettings() {
+	hasPIN := func() bool { return a.conf().PINHash != "" }
+	on := ui.NewSignal(a.cfg.Peek().PINHash != "")
+	ui.Watch(hasPIN, func(v, _ bool) { on.Set(v) })
+	ui.Watch(on.Get, func(v, _ bool) {
+		switch {
+		case v == ui.Untrack(hasPIN):
+		case v:
+			// The PIN is set once chosen; until then the box stays off.
+			on.Set(false)
+			a.pinSetup.show()
+		default:
+			a.setting(func(st *settings.Settings) { st.PINHash, st.TouchID = "", false })
 		}
-	}
-	if s.PINHash == "" {
-		return changed
-	}
-	if a.touchIDAvailable {
-		changed = ui.Checkbox(c.Key("touchid"), &s.TouchID, "Unlock with Touch ID").Changed() || changed
-	}
-	if ui.Button(c, "Change PIN…").Clicked() {
-		a.pinSetup = pinSetup{open: true}
-	}
-	return changed
+	})
+	ui.Checkbox(on, "Ask for a PIN on opening and after the screen locks")
+	ui.Show(hasPIN, func() {
+		if a.touchIDAvailable {
+			ui.Checkbox(a.settingBool(func(st *settings.Settings) *bool { return &st.TouchID }), "Unlock with Touch ID")
+		}
+		ui.Button("Change PIN…").OnClick(a.pinSetup.show)
+	})
 }
 
-func (a *App) pinSetupView(c *ui.Context) {
+func (a *App) pinSetupView() {
 	d := &a.pinSetup
-	if !d.open {
-		return
-	}
-	t := c.Theme()
-	ui.Modal(c, &d.open, func() {
-		ui.Text(c, "Choose a PIN").FontSize(16).Bold()
-		ui.TextInput(c.Key("pin"), &d.pin).Placeholder(fmt.Sprintf("At least %d digits", minPINLength)).Label("PIN").Password().AutoFocus().Width(280)
-		again := ui.TextInput(c.Key("again"), &d.again).Placeholder("PIN again").Label("PIN again").Password().Width(280)
-		d.pin, d.again = digits(d.pin), digits(d.again)
-		if d.again != "" && d.pin != d.again {
-			ui.Text(c, "The PINs differ.").FontSize(12).TextColor(t.Danger)
+	ok := func() bool { return len(d.pin.Get()) >= minPINLength && d.pin.Get() == d.again.Get() }
+	save := func() {
+		if !ui.Untrack(ok) {
+			return
 		}
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if ui.Button(c, "Cancel").Clicked() {
-				d.open = false
-			}
-			ok := len(d.pin) >= minPINLength && d.pin == d.again
-			if (ui.PrimaryButton(c, "Save").Disabled(!ok).Clicked() || again.Submitted()) && ok {
-				a.s.PINHash = hashPIN(d.pin)
-				a.save()
-				*d = pinSetup{}
-			}
+		hash := hashPIN(d.pin.Peek())
+		a.setting(func(st *settings.Settings) { st.PINHash = hash })
+		d.open.Set(false)
+		d.pin.Set("")
+		d.again.Set("")
+	}
+	ui.Dialog(d.open, func(ui.Element) {
+		digitsOnly(d.pin)
+		digitsOnly(d.again)
+		ui.Text("Choose a PIN").Style(s.FontSize(16), bold)
+		ui.TextInput(d.pin).Placeholder(fmt.Sprintf("At least %d digits", minPINLength)).Password(true).Label("PIN").AutoFocus().Style(s.Width(280))
+		ui.TextInput(d.again).Placeholder("PIN again").Password(true).OnSubmit(save).Label("PIN again").Style(s.Width(280))
+		ui.Show(func() bool { return d.again.Get() != "" && d.pin.Get() != d.again.Get() }, func() {
+			ui.Text("The PINs differ.").Style(small, s.TextColor(s.Palette.Danger))
+		})
+		ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+			ui.Button("Cancel").OnClick(func() { d.open.Set(false) })
+			ui.PrimaryButton("Save").Disabled(func() bool { return !ok() }).OnClick(save)
 		})
 	})
 }

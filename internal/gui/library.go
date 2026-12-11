@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
@@ -24,21 +25,24 @@ var gridFields = []string{
 // into view.
 type feed struct {
 	query   string
-	posts   []oxibooru.Post
-	total   int
-	loading bool
-	done    bool
-	err     error
+	posts   *ui.Signal[[]oxibooru.Post]
+	total   *ui.Signal[int]
+	loading *ui.Signal[bool]
+	done    *ui.Signal[bool]
+	err     *ui.Signal[error]
 	gen     int
 
-	grid   ui.GridState
-	flow   flowState
-	list   ui.ListState
-	layout string
-	cursor int
-	chosen ui.Selection[int64]
-	// anchor is the post Shift-click chooses from.
-	anchor int
+	// cursor is the post the keyboard is on, 0 for none.
+	cursor *ui.Signal[int64]
+	chosen *ui.Set[int64]
+	// anchor is the post Shift-click chooses from in a flow layout.
+	anchor int64
+	scroll *ui.ScrollState
+	view   ui.Element
+	// reveal scrolls the posts' view to post i.
+	reveal func(i int)
+	// flow is where a justified or masonry layout put the posts.
+	flow *ui.Memo[flowLayout]
 }
 
 const keepFeeds = 6
@@ -62,127 +66,119 @@ func (a *App) openFeed(q string) *feed {
 		}
 		return f
 	}
-	f := &feed{query: q, cursor: -1, anchor: -1, flow: flowState{reveal: -1}}
-	f.grid.Key = func(i int) any {
-		if i < len(f.posts) {
-			return f.posts[i].ID
-		}
-		return -int64(i) - 1
+	f := &feed{
+		query:   q,
+		posts:   ui.NewSignalFunc[[]oxibooru.Post](nil, nil),
+		total:   ui.NewSignal(0),
+		loading: ui.NewSignal(true),
+		done:    ui.NewSignal(false),
+		err:     ui.NewSignal[error](nil),
+		cursor:  ui.NewSignal[int64](0),
+		chosen:  ui.NewSet[int64](),
+		scroll:  ui.NewScrollState(),
 	}
-	f.grid.Label = func(i int) string {
-		if i < len(f.posts) {
-			return "Post " + strconv.FormatInt(f.posts[i].ID, 10)
-		}
-		return ""
-	}
-	f.grid.Selected = &f.cursor
-	f.grid.Selection = &f.chosen
 	a.feeds = append(a.feeds, f)
 	if len(a.feeds) > keepFeeds {
 		a.feeds = slices.Delete(a.feeds, 0, 1)
 	}
-	f.loadMore(a)
+	f.fetch(a)
 	return f
 }
 
 // loadMore loads the next page of the feed.
 func (f *feed) loadMore(a *App) {
-	if f.loading || f.done {
+	if f.loading.Peek() || f.done.Peek() {
 		return
 	}
-	f.loading, f.err = true, nil
-	gen, offset, q := f.gen, len(f.posts), f.query
-	limit := a.s.PageSize
+	f.loading.Set(true)
+	f.err.Set(nil)
+	f.fetch(a)
+}
+
+func (f *feed) fetch(a *App) {
+	gen, offset, q := f.gen, len(f.posts.Peek()), f.query
+	limit := a.cfg.Peek().PageSize
 	async(a, func(ctx context.Context, c *oxibooru.Client) (*oxibooru.Page[oxibooru.Post], error) {
 		return c.Posts(ctx, oxibooru.Search{Query: q, Offset: offset, Limit: limit, Fields: gridFields})
 	}, func(page *oxibooru.Page[oxibooru.Post], err error) {
 		if gen != f.gen {
 			return
 		}
-		f.loading = false
+		f.loading.Set(false)
 		if err != nil {
-			f.err = err
+			f.err.Set(err)
 			return
 		}
-		seen := make(map[int64]bool, len(f.posts))
-		for _, p := range f.posts {
+		posts := f.posts.Peek()
+		seen := make(map[int64]bool, len(posts))
+		for _, p := range posts {
 			seen[p.ID] = true
 		}
+		posts = slices.Clip(posts)
 		for _, p := range page.Results {
 			// Posts added meanwhile move the pages along: skip what came
 			// already.
 			if !seen[p.ID] {
-				f.posts = append(f.posts, p)
+				posts = append(posts, p)
 			}
 		}
-		f.total = page.Total
+		f.posts.Set(posts)
+		f.total.Set(page.Total)
 		a.noteCount(q, page.Total)
-		f.done = len(page.Results) == 0 || len(f.posts) >= page.Total
+		f.done.Set(len(page.Results) == 0 || len(posts) >= page.Total)
 	})
 }
 
 // reload loads the feed again from its start, keeping the posts chosen.
 func (f *feed) reload(a *App) {
 	f.gen++
-	f.posts, f.total, f.done, f.loading, f.err = nil, 0, false, false, nil
-	f.loadMore(a)
+	f.posts.Set(nil)
+	f.total.Set(0)
+	f.done.Set(false)
+	f.err.Set(nil)
+	f.loading.Set(true)
+	f.fetch(a)
 }
 
 // index returns the place of a post in the feed, -1 when not there.
 func (f *feed) index(id int64) int {
-	return slices.IndexFunc(f.posts, func(p oxibooru.Post) bool { return p.ID == id })
+	return slices.IndexFunc(f.posts.Peek(), func(p oxibooru.Post) bool { return p.ID == id })
 }
 
 // chosenPosts returns the posts chosen, in their order.
 func (f *feed) chosenPosts() []*oxibooru.Post {
 	var out []*oxibooru.Post
-	for i := range f.posts {
-		if f.chosen.Has(f.posts[i].ID) {
-			out = append(out, &f.posts[i])
+	posts := f.posts.Peek()
+	for i := range posts {
+		if f.chosen.PeekHas(posts[i].ID) {
+			out = append(out, &posts[i])
 		}
 	}
 	return out
 }
 
-// click chooses post i as a click does in a grid: Cmd adds it or takes it
-// out, Shift chooses the posts from the one clicked before.
-func (f *feed) click(i int, mods ui.Modifiers) {
-	id := f.posts[i].ID
-	switch {
-	case mods&ui.Shift != 0 && f.anchor >= 0 && f.anchor < len(f.posts):
-		f.chosen.Clear()
-		for j := min(f.anchor, i); j <= max(f.anchor, i); j++ {
-			f.chosen.Add(f.posts[j].ID)
-		}
-	case mods&ui.Cmd != 0:
-		if f.chosen.Has(id) {
-			f.chosen.Remove(id)
-		} else {
-			f.chosen.Add(id)
-		}
-		f.anchor = i
-	default:
-		f.chosen.Clear()
-		f.chosen.Add(id)
-		f.anchor = i
-	}
-	f.cursor = i
-	f.focus()
-}
-
 // current returns the post the cursor is on, nil for none.
 func (f *feed) current() *oxibooru.Post {
-	if f.cursor < 0 || f.cursor >= len(f.posts) {
-		return nil
+	if i := f.index(f.cursor.Peek()); i >= 0 {
+		return &f.posts.Peek()[i]
 	}
-	return &f.posts[f.cursor]
+	return nil
+}
+
+// choose moves the cursor to post id, choosing it alone.
+func (f *feed) choose(id int64) {
+	f.chosen.Replace(id)
+	f.cursor.Set(id)
+	f.anchor = id
 }
 
 // postChanged puts a post's new state everywhere it shows.
 func (a *App) postChanged(p *oxibooru.Post) {
 	for _, f := range a.feeds {
 		if i := f.index(p.ID); i >= 0 {
-			mergePost(&f.posts[i], p)
+			posts := slices.Clone(f.posts.Peek())
+			mergePost(&posts[i], p)
+			f.posts.Set(posts)
 		}
 	}
 	a.insp.changed(p)
@@ -205,14 +201,18 @@ func mergePost(dst, src *oxibooru.Post) {
 // postsDeleted takes posts out of every feed.
 func (a *App) postsDeleted(ids ...int64) {
 	for _, f := range a.feeds {
-		before := len(f.posts)
-		f.posts = slices.DeleteFunc(f.posts, func(p oxibooru.Post) bool { return slices.Contains(ids, p.ID) })
-		f.total -= before - len(f.posts)
-		for _, id := range ids {
-			f.chosen.Remove(id)
+		before := f.posts.Peek()
+		after := slices.DeleteFunc(slices.Clone(before), func(p oxibooru.Post) bool { return slices.Contains(ids, p.ID) })
+		if len(after) == len(before) {
+			continue
 		}
-		if f.cursor >= len(f.posts) {
-			f.cursor = len(f.posts) - 1
+		f.posts.Set(after)
+		f.total.Set(f.total.Peek() - (len(before) - len(after)))
+		for _, id := range ids {
+			f.chosen.Delete(id)
+		}
+		if slices.Contains(ids, f.cursor.Peek()) {
+			f.cursor.Set(0)
 		}
 	}
 	a.insp.deleted(ids)
@@ -225,36 +225,50 @@ func (a *App) postsAdded() {
 			f.reload(a)
 		}
 	}
-	a.home.loaded = false
+	a.home.stale()
 }
 
-// libraryView shows the posts a query finds, in a grid beside the
-// inspector.
-func (a *App) libraryView(c *ui.Context, q string) {
-	f := a.openFeed(q)
-	if a.keys(c) && c.Shortcut(0, ui.KeyI) {
-		a.s.HideInspector = !a.s.HideInspector
-		a.save()
-	}
-	if a.keys(c) && c.Shortcut(0, ui.KeyP) && len(f.posts) > 0 {
-		f.cursor = 0
-		f.chosen.Clear()
-		f.chosen.Add(f.posts[0].ID)
-		f.scrollToStart()
-		f.focus()
-	}
-	ui.Column(c).Fill().Children(func() {
-		a.libraryBar(c, f)
-		if a.s.ShowFilters {
-			a.filterBar(c, f.query)
+// libraryView shows the posts the route's query finds, in a grid beside
+// the inspector.
+func (a *App) libraryView(r *ui.Route) {
+	here := func() bool { return a.router.Path() == "/posts" }
+	ui.Shortcut(0, ui.KeyI, func() {
+		if here() && a.keys() {
+			a.setting(func(st *settings.Settings) { st.HideInspector = !st.HideInspector })
 		}
-		ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() { a.grid(c, f) })
-			if !a.s.HideInspector {
-				line := ui.Box(c).Width(1).Background(c.Theme().Border).Shrink(0)
-				a.resizer(c, line, &a.s.InspectorWidth, -1, 260, 640)
-				ui.Column(c).Width(a.s.InspectorWidth).Shrink(0).Children(func() { a.inspectorView(c, f) })
+	})
+	ui.Shortcut(0, ui.KeyP, func() {
+		if !here() || !a.keys() {
+			return
+		}
+		if f := a.feedOf(a.router.Query("q")); f != nil && len(f.posts.Peek()) > 0 {
+			f.choose(f.posts.Peek()[0].ID)
+			f.scroll.ScrollTo(0, 0)
+			f.view.Focus()
+		}
+	})
+	inspW := settingSignal(a, func(st *settings.Settings) *float32 { return &st.InspectorWidth }, true)
+	showInsp := a.cfg.Select(func(st *settings.Settings) bool { return !st.HideInspector })
+	ui.DynamicOn(func() string { return r.Query("q") }, func(q string) {
+		f := a.openFeed(q)
+		ui.Watch(func() int64 {
+			if f.chosen.Len() > 1 {
+				return 0
 			}
+			return f.cursor.Get()
+		}, func(id, _ int64) { a.insp.follow(a, id) })
+		ui.Column().Style(fill).Children(func() {
+			a.libraryBar(f)
+			ui.Show(a.cfg.Select(func(st *settings.Settings) bool { return st.ShowFilters }), func() { a.filterBar(f.query) })
+			ui.Box().Style(grow, s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+				ui.Show(showInsp, func() {
+					ui.Split(inspW, func() { a.grid(f) }, func() {
+						ui.Column().Style(fill, s.BorderWidth(s.Pad(0, 0, 0, 1)), s.BorderColor(s.Palette.Border)).Children(func() {
+							a.inspectorView(f)
+						})
+					}).Second().Limits(ui.SplitLimits{SecondMin: 260, SecondMax: 640}).Gap(0).Style(fill)
+				}, func() { a.grid(f) })
+			})
 		})
 	})
 }
@@ -278,48 +292,51 @@ var typeFilters = []struct{ label, value string }{
 
 // libraryBar shows how many posts the query finds, and filters and sorts
 // them.
-func (a *App) libraryBar(c *ui.Context, f *feed) {
-	t := c.Theme()
+func (a *App) libraryBar(f *feed) {
 	q := f.query
-	ui.Row(c).Padding(6, 12).Gap(10).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-		count := "Loading…"
-		switch {
-		case f.err != nil && len(f.posts) == 0:
-			count = "Couldn't load"
-		case !f.loading || len(f.posts) > 0:
-			count = pluralize(f.total, "post", "posts")
-		}
-		if n := f.chosen.Len(); n > 1 {
-			count = fmt.Sprintf("%d of %s chosen", n, pluralize(f.total, "post", "posts"))
-		}
-		ui.Text(c, count).TextColor(t.TextMuted).SingleLine().FontFeatures("tnum")
+	sess := a.session()
+	ui.Row().Style(s.Padding(6, 12), s.Gap(10), s.Align(s.Center), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border)).Children(func() {
+		ui.Text(func() string {
+			total := pluralize(f.total.Get(), "post", "posts")
+			switch {
+			case f.chosen.Len() > 1:
+				return fmt.Sprintf("%d of %s chosen", f.chosen.Len(), total)
+			case f.err.Get() != nil && len(f.posts.Get()) == 0:
+				return "Couldn't load"
+			case f.loading.Get() && len(f.posts.Get()) == 0:
+				return "Loading…"
+			}
+			return total
+		}).Style(muted, oneLine, tnum)
 
-		ui.Spacer(c)
+		ui.Spacer()
 
-		typ := 0
 		cur := oxibooru.TokenValue(q, "type")
 		if cur == "flash" {
 			cur = "flash,document"
 		}
-		for i, tf := range typeFilters {
-			if tf.value == cur {
-				typ = i
-			}
-		}
+		typ := ui.NewSignal(0)
 		labels := make([]string, len(typeFilters))
 		for i, tf := range typeFilters {
 			labels[i] = tf.label
+			if tf.value == cur {
+				typ = ui.NewSignal(i)
+			}
 		}
-		if ui.Segmented(c.Key("type"), &typ, labels...).Label("Type").Changed() {
-			value := typeFilters[typ].value
-			if value == "flash,document" && a.sess.info.Config.Szurubooru() {
+		ui.Segmented(typ, labels...).Label("Type")
+		ui.Watch(typ.Get, func(i, _ int) {
+			value := typeFilters[i].value
+			if value == cur {
+				return
+			}
+			if value == "flash,document" && sess.info.Config.Szurubooru() {
 				value = "flash" // Szurubooru keeps no documents
 			}
 			a.router.Replace(postsURL(oxibooru.SetToken(q, "type", value)))
-		}
+		})
 
-		if a.sess.safetyEnabled() {
-			a.safetyFilter(c, q)
+		if sess.safetyEnabled() {
+			a.safetyFilter(q)
 		}
 
 		sortLabel := "Newest"
@@ -332,88 +349,79 @@ func (a *App) libraryBar(c *ui.Context, f *feed) {
 		if curSort != "" && sortLabel == "Newest" {
 			sortLabel = curSort
 		}
-		menuButton(c.Key("sort"), iconSort, sortLabel, "Sort", func(m *ui.Menu) {
+		menuButton(func() *ui.SVG { return iconSort }, func() string { return sortLabel }, "Sort", func(m *ui.Menu) {
 			for _, so := range sortOptions {
-				if m.Item(so.label).Radio(so.token == curSort).Chosen() {
+				m.Item(so.label).Radio(so.token == curSort).OnClick(func() {
 					a.router.Replace(postsURL(oxibooru.SetToken(q, "sort", so.token)))
-				}
+				})
 			}
 		})
 
-		filters := on(iconButton(c.Key("filters"), iconFilter, "Show or hide filters"), a.s.ShowFilters || filtersActive(q), c)
-		if filters.Clicked() {
-			a.s.ShowFilters = !a.s.ShowFilters
-			a.save()
-		}
+		active := filtersActive(q)
+		on(iconButton(iconFilter, "Show or hide filters"), func() bool { return active || a.conf().ShowFilters }).OnClick(func() {
+			a.setting(func(st *settings.Settings) { st.ShowFilters = !st.ShowFilters })
+		})
 
 		if strings.TrimSpace(q) != "" {
-			if iconButton(c.Key("save"), iconBookmark, "Save this search in the sidebar").Clicked() {
+			iconButton(iconBookmark, "Save this search in the sidebar").OnClick(func() {
 				a.editSearch(-1, settings.SavedSearch{Name: q, Query: q})
-			}
+			})
 		}
 
-		a.layoutMenu(c)
-		if a.s.Layout != layoutList {
-			size := a.s.ThumbnailSize
-			if ui.Slider(c.Key("size"), &size, 100, 360).Width(110).Label("Thumbnail size").Tooltip("Thumbnail size").Changed() {
-				a.s.ThumbnailSize = size
-				a.saveLater()
-			}
-		}
+		a.layoutMenu()
+		ui.Show(func() bool { return a.conf().Layout != layoutList }, func() {
+			size := settingSignal(a, func(st *settings.Settings) *float64 { return &st.ThumbnailSize }, true)
+			ui.Slider(size, 100, 360).Label("Thumbnail size").Tooltip("Thumbnail size").Style(s.Width(110))
+		})
 
-		panel := on(iconButton(c.Key("inspector"), iconPanelRight, "Show or hide the inspector (I)"), !a.s.HideInspector, c)
-		if panel.Clicked() {
-			a.s.HideInspector = !a.s.HideInspector
-			a.save()
-		}
+		on(iconButton(iconPanelRight, "Show or hide the inspector (I)"), func() bool { return !a.conf().HideInspector }).OnClick(func() {
+			a.setting(func(st *settings.Settings) { st.HideInspector = !st.HideInspector })
+		})
 	})
 }
 
 // safetyFilter toggles the safeties the query keeps.
-func (a *App) safetyFilter(c *ui.Context, q string) {
+func (a *App) safetyFilter(q string) {
 	cur := oxibooru.TokenValue(q, "safety")
 	if cur == "" {
 		cur = oxibooru.TokenValue(q, "rating")
 	}
-	on := map[oxibooru.Safety]bool{}
-	if cur == "" {
-		for _, s := range oxibooru.Safeties {
-			on[s] = true
-		}
-	} else {
-		for s := range strings.SplitSeq(cur, ",") {
-			on[oxibooru.Safety(s)] = true
-		}
+	shown := map[oxibooru.Safety]bool{}
+	for _, sf := range oxibooru.Safeties {
+		shown[sf] = cur == ""
 	}
-	changed := false
-	ui.ToggleGroup(c.Key("safety"), func() {
-		for _, s := range oxibooru.Safeties {
-			v := on[s]
-			tg := ui.Toggle(c.Key(s), &v, safetyLabel(s)).Tooltip("Show " + string(s) + " posts")
-			if tg.Changed() {
-				on[s] = v
-				changed = true
-			}
+	for sf := range strings.SplitSeq(cur, ",") {
+		shown[oxibooru.Safety(sf)] = true
+	}
+	on := map[oxibooru.Safety]*ui.Signal[bool]{}
+	ui.ToggleGroup(func() {
+		for _, sf := range oxibooru.Safeties {
+			on[sf] = ui.NewSignal(shown[sf])
+			ui.Toggle(on[sf], safetyLabel(sf)).Tooltip("Show " + string(sf) + " posts")
 		}
 	}).Label("Safety")
-	if changed {
+	ui.Watch(func() string {
 		var keep []string
-		for _, s := range oxibooru.Safeties {
-			if on[s] {
-				keep = append(keep, string(s))
+		for _, sf := range oxibooru.Safeties {
+			if on[sf].Get() {
+				keep = append(keep, string(sf))
 			}
 		}
-		value := strings.Join(keep, ",")
-		if len(keep) == len(oxibooru.Safeties) || len(keep) == 0 {
-			value = ""
+		if len(keep) == len(oxibooru.Safeties) {
+			return ""
 		}
-		q = oxibooru.SetToken(q, "rating", "")
-		a.router.Replace(postsURL(oxibooru.SetToken(q, "safety", value)))
-	}
+		return strings.Join(keep, ",")
+	}, func(value, _ string) {
+		if value == cur || (value == "" && cur == "") {
+			return
+		}
+		next := oxibooru.SetToken(q, "rating", "")
+		a.router.Replace(postsURL(oxibooru.SetToken(next, "safety", value)))
+	})
 }
 
-func safetyLabel(s oxibooru.Safety) string {
-	switch s {
+func safetyLabel(sf oxibooru.Safety) string {
+	switch sf {
 	case oxibooru.Safe:
 		return "Safe"
 	case oxibooru.Sketchy:
@@ -421,137 +429,149 @@ func safetyLabel(s oxibooru.Safety) string {
 	case oxibooru.Unsafe:
 		return "Unsafe"
 	}
-	return string(s)
+	return string(sf)
 }
 
 // safetyColor is the color that marks a safety.
-func safetyColor(s oxibooru.Safety, t *ui.Theme) ui.Color {
-	switch s {
+func safetyColor(sf oxibooru.Safety) s.Color {
+	switch sf {
 	case oxibooru.Sketchy:
-		return t.Warning
+		return s.Palette.Warning
 	case oxibooru.Unsafe:
-		return t.Danger
+		return s.Palette.Danger
 	}
-	return t.Success
+	return s.Palette.Success
+}
+
+// placeholders are the cells of the posts of the next page, which load it
+// as they show.
+func (f *feed) withPlaceholders() []oxibooru.Post {
+	posts := f.posts.Get()
+	if f.done.Get() || f.err.Get() != nil {
+		return posts
+	}
+	n := max(0, min(f.total.Get()-len(posts), 12))
+	out := slices.Grow(slices.Clip(posts), n)
+	for i := range n {
+		out = append(out, oxibooru.Post{ID: -int64(i) - 1})
+	}
+	return out
 }
 
 // grid shows the feed's posts, loading more as they scroll into view.
-func (a *App) grid(c *ui.Context, f *feed) {
-	t := c.Theme()
-	if f.err != nil && len(f.posts) == 0 {
-		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
-			ui.Icon(c, iconAlert).FontSize(32).TextColor(t.Danger)
-			ui.Text(c, f.err.Error()).Wrap().MaxWidth(420).TextAlign(ui.Center)
-			if ui.Button(c, "Try Again").Clicked() {
-				f.reload(a)
+func (a *App) grid(f *feed) {
+	nearEnd(f.scroll, 1600, func() { f.loadMore(a) })
+	failed := func() bool { return f.err.Get() != nil && len(f.posts.Get()) == 0 }
+	empty := func() bool { return !f.loading.Get() && f.done.Get() && len(f.posts.Get()) == 0 }
+	ui.Box().Style(fill).Children(func() {
+		ui.Show(failed, func() {
+			ui.Column().Style(fill, centered, s.Gap(10)).Children(func() {
+				ui.Icon(iconAlert).Style(s.FontSize(32), s.TextColor(s.Palette.Danger))
+				ui.Text(func() string {
+					if err := f.err.Get(); err != nil {
+						return err.Error()
+					}
+					return ""
+				}).Style(s.Wrap(true), s.MaxWidth(420), s.TextAlign(s.Center))
+				ui.Button("Try Again").OnClick(func() { f.reload(a) })
+			})
+		}, func() {
+			ui.Show(empty, func() {
+				ui.Column().Style(fill, centered, s.Gap(10)).Children(func() {
+					ui.Icon(iconImage).Style(s.FontSize(40), muted)
+					if strings.TrimSpace(f.query) == "" {
+						ui.Text("No posts yet").Style(s.FontSize(18), bold)
+						ui.Text("Drop files here, paste them, or click Upload.").Style(muted)
+					} else {
+						ui.Text("Nothing matches “"+f.query+"”").Style(s.FontSize(16), bold)
+					}
+				})
+			}, func() {
+				ui.DynamicOn(func() string { return a.conf().Layout }, func(layout string) {
+					switch layout {
+					case layoutList:
+						a.tableView(f)
+					case layoutJustified, layoutMasonry:
+						a.flowView(f, layout)
+					default:
+						a.gridView(f)
+					}
+				})
+			})
+		})
+		ui.Show(func() bool { return f.loading.Get() && len(f.posts.Get()) == 0 }, func() {
+			ui.Row().Style(s.Position(s.Absolute), s.Top(12), s.Left(12)).Children(func() { ui.Spinner() })
+		})
+	})
+}
+
+// postKeys gives the posts' view its keys, and keeps it to focus it.
+func (a *App) postKeys(f *feed, view ui.Element) {
+	f.view = view
+	remove := func() { a.deletePosts(a.actionPosts(f, nil)) }
+	view.OnShortcut(0, ui.KeyDelete, remove).
+		OnShortcut(0, ui.KeyBackspace, remove).
+		OnShortcut(0, ui.KeyL, func() {
+			if a.keys() {
+				a.toggleFavorites(a.actionPosts(f, nil))
+			}
+		}).
+		OnShortcut(ui.Cmd, ui.KeyC, func() {
+			if p := f.current(); p != nil {
+				a.copyText(a.postLink(p.ID))
 			}
 		})
-		return
+}
+
+// gridView lays the feed's posts out in a grid of squares.
+func (a *App) gridView(f *feed) {
+	ui.DynamicOn(func() float64 { return a.conf().ThumbnailSize }, func(size float64) {
+		g := ui.GridView(f.withPlaceholders, postKey, func(p oxibooru.Post, _ ui.ListRow) {
+			a.thumbnail(f, p, float32(size))
+		}).CellSize(float32(size), float32(size)).Select(f.cursor).SelectMany(f.chosen).
+			ItemLabel(postLabel).OnActivate(func(p oxibooru.Post) { a.openPost(f, p.ID) }).
+			Label("Posts").Style(fill)
+		f.reveal = func(i int) { g.ScrollTo(i, 0) }
+		a.postKeys(f, g.TrackScroll(f.scroll))
+	})
+}
+
+func postKey(p oxibooru.Post) int64 { return p.ID }
+
+func postLabel(p oxibooru.Post) string {
+	if p.ID < 0 {
+		return ""
 	}
-	if !f.loading && f.done && len(f.posts) == 0 {
-		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
-			ui.Icon(c, iconImage).FontSize(40).TextColor(t.TextMuted)
-			if strings.TrimSpace(f.query) == "" {
-				ui.Text(c, "No posts yet").FontSize(18).Bold()
-				ui.Text(c, "Drop files here, paste them, or click Upload.").TextColor(t.TextMuted)
-			} else {
-				ui.Text(c, "Nothing matches “"+f.query+"”").FontSize(16).Bold()
-			}
-		})
-		return
-	}
-	size := float32(a.s.ThumbnailSize)
-	n := len(f.posts)
-	if !f.done {
-		// A row of placeholders that load the next page as they show.
-		n += min(f.total-len(f.posts), 12)
-		n = max(n, len(f.posts))
-	}
-	f.layout = a.s.Layout
-	var grid ui.Element
-	var changed, submitted bool
-	switch f.layout {
-	case layoutList:
-		grid, changed, submitted = a.tableView(c, f)
-	case layoutJustified, layoutMasonry:
-		grid, submitted = a.flowView(c, f, n, f.layout)
-	default:
-		f.layout = layoutGrid
-		grid = ui.GridView(c.Key("grid:"+f.query), &f.grid, n, size, size, func(i int) {
-			if i >= len(f.posts)-24 {
-				f.loadMore(a)
-			}
-			if i >= len(f.posts) {
-				ui.Box(c).Grow(1).Radius(t.Radius).Background(t.Surface)
-				return
-			}
-			a.thumbnail(c, f, i, size)
-		}).Grow(1).Label("Posts")
-		changed, submitted = grid.Changed(), grid.Submitted()
-	}
-	if changed {
-		f.anchor = f.cursor
-		a.insp.follow(a, f)
-	}
-	if submitted {
-		if p := f.current(); p != nil {
-			a.openPost(f, p.ID)
-		}
-	}
-	if grid.Shortcut(0, ui.KeyDelete) || grid.Shortcut(0, ui.KeyBackspace) {
-		a.deletePosts(a.actionPosts(f, nil))
-	}
-	if a.keys(c) && grid.Shortcut(0, ui.KeyL) {
-		a.toggleFavorites(a.actionPosts(f, nil))
-	}
-	if grid.Shortcut(ui.Cmd, ui.KeyC) {
-		if p := f.current(); p != nil {
-			c.WriteClipboard(a.postLink(p.ID))
-			a.toast("Copied the link")
-		}
-	}
-	if f.loading && len(f.posts) == 0 {
-		ui.Row(c).Absolute().Top(12).Left(12).Gap(8).Children(func() {
-			ui.Spinner(c)
-		})
-	}
-	a.insp.follow(a, f)
+	return "Post " + strconv.FormatInt(p.ID, 10)
 }
 
 // thumbnail is the cell of a post in the grid.
-func (a *App) thumbnail(c *ui.Context, f *feed, i int, size float32) {
-	t := c.Theme()
-	p := &f.posts[i]
-	cell := ui.Box(c).Grow(1).Radius(t.Radius - 1).Clip()
+func (a *App) thumbnail(f *feed, p oxibooru.Post, size float32) {
+	if p.ID < 0 {
+		ui.Box().Style(fill, s.Radius(radius), s.Background(s.Palette.Surface))
+		return
+	}
+	sess := a.session()
+	cell := ui.Box().Style(fill, s.Radius(radius-1), s.Overflow(s.Clip))
 	cell.ContextMenu(func(m *ui.Menu) {
-		if !f.chosen.Has(p.ID) {
-			f.chosen.Clear()
-			f.chosen.Add(p.ID)
-			f.cursor = i
+		if !f.chosen.PeekHas(p.ID) {
+			f.choose(p.ID)
 		}
-		a.postsMenu(m, f, a.actionPosts(f, p))
+		a.postsMenu(m, f, a.actionPosts(f, &p))
 	})
-	// The drag source takes the press from the grid's cell, so it chooses
-	// and opens the post as the cell would.
-	a.dragOut(cell, func() []*oxibooru.Post { return a.actionPosts(f, p) })
-	if cell.Clicked() {
-		f.click(i, cell.ClickModifiers())
-	}
-	if cell.DoubleClicked() {
-		a.openPost(f, p.ID)
-	}
-	scale := float32(2)
+	a.dragOut(cell, func() []*oxibooru.Post { return a.actionPosts(f, &p) })
 	cell.Children(func() {
-		img := netimage.Image(c, a.sess.client.DataURL(p.ThumbnailURL), netimage.Options{MaxSide: int(size * scale), Fit: ui.Cover}).Fill()
-		if a.s.BlurUnsafe && p.Safety == oxibooru.Unsafe {
-			img.Blur(14)
+		img := netimage.Image(sess.client.DataURL(p.ThumbnailURL), netimage.Options{MaxSide: int(size * 2), Fit: ui.Cover}).Style(fill)
+		if p.Safety == oxibooru.Unsafe {
+			img.Style(s.When(func() bool { return a.conf().BlurUnsafe }, s.Blur(14)))
 		}
-		ui.Row(c).Absolute().Left(6).Bottom(6).Gap(4).PassThrough().Children(func() {
-			badge := func(s *ui.SVG, label string) {
-				ui.Row(c).Gap(3).Padding(2, 5).Radius(6).Background(ui.RGBA(0, 0, 0, 0.6)).TextColor(ui.RGB(255, 255, 255)).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, s).FontSize(12)
+		ui.Row().PassThrough(true).Style(s.Position(s.Absolute), s.Left(6), s.Bottom(6), s.Gap(4)).Children(func() {
+			badge := func(ic *ui.SVG, label string) {
+				ui.Row().Style(s.Gap(3), s.Padding(2, 5), s.Radius(6), s.Background(s.RGBA(0, 0, 0, 0.6)),
+					s.TextColor(s.RGB(255, 255, 255)), s.Align(s.Center)).Children(func() {
+					ui.Icon(ic).Style(s.FontSize(12))
 					if label != "" {
-						ui.Text(c, label).FontSize(11).SingleLine()
+						ui.Text(label).Style(s.FontSize(11), oneLine)
 					}
 				})
 			}
@@ -561,7 +581,7 @@ func (a *App) thumbnail(c *ui.Context, f *feed, i int, size float32) {
 			case oxibooru.TypeAnimation:
 				badge(iconPlay, "GIF")
 			case oxibooru.TypeFlash, oxibooru.TypeDocument:
-				badge(iconFile, strings.ToUpper(strings.TrimPrefix(extOf(p), ".")))
+				badge(iconFile, strings.ToUpper(strings.TrimPrefix(extOf(&p), ".")))
 			}
 			if p.OwnFavorite {
 				badge(iconHeartFilled, "")
@@ -570,15 +590,16 @@ func (a *App) thumbnail(c *ui.Context, f *feed, i int, size float32) {
 				badge(iconNote, "")
 			}
 		})
-		if f.chosen.Has(p.ID) {
-			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Radius(t.Radius-1).Border(3, t.Accent).PassThrough()
-			ui.Box(c).Absolute().Top(6).Left(6).Size(20, 20).Radius(10).Center().Background(t.Accent).PassThrough().Children(func() {
-				ui.Icon(c, iconCheck).FontSize(12).TextColor(t.AccentText)
+		ui.Show(func() bool { return f.chosen.Has(p.ID) }, func() {
+			ui.Box().PassThrough(true).Style(overlay, s.Radius(radius-1), s.BorderWidth(3), s.BorderColor(s.Palette.Accent))
+			ui.Box().PassThrough(true).Style(s.Position(s.Absolute), s.Top(6), s.Left(6), s.Size(20), s.Radius(10), centered,
+				s.Background(s.Palette.Accent)).Children(func() {
+				ui.Icon(iconCheck).Style(s.FontSize(12), s.TextColor(s.Palette.AccentText))
 			})
-		}
-		if a.sess.safetyEnabled() && p.Safety != oxibooru.Safe && p.Safety != "" {
-			ui.Box(c).Absolute().Top(6).Right(6).Size(10, 10).Radius(5).Background(safetyColor(p.Safety, t)).
-				Border(1.5, ui.RGBA(255, 255, 255, 0.85)).PassThrough()
+		})
+		if sess.safetyEnabled() && p.Safety != oxibooru.Safe && p.Safety != "" {
+			ui.Box().PassThrough(true).Style(s.Position(s.Absolute), s.Top(6), s.Right(6), s.Size(10), s.Radius(5),
+				s.Background(safetyColor(p.Safety)), s.BorderWidth(1.5), s.BorderColor(s.RGBA(255, 255, 255, 0.85)))
 		}
 	})
 }
@@ -593,7 +614,7 @@ func (a *App) actionPosts(f *feed, p *oxibooru.Post) []*oxibooru.Post {
 	if p == nil {
 		return chosen
 	}
-	if f.chosen.Has(p.ID) && len(chosen) > 0 {
+	if f.chosen.PeekHas(p.ID) && len(chosen) > 0 {
 		return chosen
 	}
 	return []*oxibooru.Post{p}
@@ -601,6 +622,9 @@ func (a *App) actionPosts(f *feed, p *oxibooru.Post) []*oxibooru.Post {
 
 // openPost shows a post in the viewer, going through the feed's posts.
 func (a *App) openPost(f *feed, id int64) {
+	if id <= 0 {
+		return
+	}
 	target := "/post/" + strconv.FormatInt(id, 10)
 	if f != nil && f.query != "" {
 		target += "?q=" + urlQueryEscape(f.query)
@@ -610,7 +634,7 @@ func (a *App) openPost(f *feed, id int64) {
 
 // postLink returns the address of a post in the server's web client.
 func (a *App) postLink(id int64) string {
-	return strings.TrimSuffix(a.sess.client.SiteURL(), "/") + "/post/" + strconv.FormatInt(id, 10)
+	return strings.TrimSuffix(a.session().client.SiteURL(), "/") + "/post/" + strconv.FormatInt(id, 10)
 }
 
 func extOf(p *oxibooru.Post) string {

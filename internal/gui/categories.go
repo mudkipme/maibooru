@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
 )
@@ -12,97 +13,118 @@ import (
 type categoriesPage struct {
 	newTag  newCategory
 	newPool newCategory
-	busy    bool
 }
 
 type newCategory struct {
-	name  string
-	color ui.Color
+	name  *ui.Signal[string]
+	color *ui.Signal[s.Color]
+}
+
+func newCategoriesPage() *categoriesPage {
+	nc := func() newCategory {
+		return newCategory{name: ui.NewSignal(""), color: ui.NewSignal(s.Hex("#6b7280"))}
+	}
+	return &categoriesPage{newTag: nc(), newPool: nc()}
 }
 
 // hexColor writes a color as CSS's #rrggbb.
-func hexColor(c ui.Color) string {
+func hexColor(c s.Color) string {
 	c = c.SRGB()
 	return fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B)
 }
 
-func (a *App) categoriesView(c *ui.Context) {
-	s := a.sess
-	t := c.Theme()
-	cp := &a.cats
-	if cp.newTag.color.A == 0 {
-		cp.newTag.color = ui.Hex("#6b7280")
-		cp.newPool.color = ui.Hex("#6b7280")
-	}
-	ui.Scroll(c.Key("cats")).Fill().Children(func() {
-		ui.Column(c).Padding(20, 24).Gap(28).MaxWidth(760).Children(func() {
-			ui.Column(c).Gap(10).Children(func() {
-				ui.Text(c, "Tag Categories").FontSize(18).Bold()
-				ui.Text(c, "Tags show in the colors of their categories, in the categories' order.").TextColor(t.TextMuted)
-				card(c).Gap(0).Padding(0).Children(func() {
-					for i := range s.tagCats {
-						cat := s.tagCats[i]
-						a.categoryRow(c, cat.Name, cat.Color, cat.Usages, "tags", cat.Default, &cat.Order, func(f oxibooru.CategoryFields) {
-							f.Version = cat.Version
-							a.do(func(ctx context.Context, cl *oxibooru.Client) error {
-								_, err := cl.UpdateTagCategory(ctx, cat.Name, f)
-								return err
-							}, a.refreshCategories)
-						}, func() {
-							a.do(func(ctx context.Context, cl *oxibooru.Client) error {
-								_, err := cl.SetDefaultTagCategory(ctx, cat.Name)
-								return err
-							}, a.refreshCategories)
-						}, func() {
-							a.do(func(ctx context.Context, cl *oxibooru.Client) error {
-								return cl.DeleteTagCategory(ctx, cat.Name, cat.Version)
-							}, a.refreshCategories)
-						}, "tag_category")
-					}
+// category is a tag or pool category, as the page edits it.
+type category struct {
+	name, color string
+	usages      int
+	order       *int
+	isDefault   bool
+	update      func(oxibooru.CategoryFields)
+	makeDefault func()
+	remove      func()
+}
+
+func (a *App) categoriesView() {
+	sess := a.session()
+	cp := a.cats
+	ui.ScrollView().Style(fill).Children(func() {
+		ui.Column().Style(s.Padding(20, 24), s.Gap(28), s.MaxWidth(760)).Children(func() {
+			ui.Column().Style(s.Gap(10)).Children(func() {
+				ui.Text("Tag Categories").Style(s.FontSize(18), bold)
+				ui.Text("Tags show in the colors of their categories, in the categories' order.").Style(muted)
+				card().Style(s.Gap(0), s.Padding(0)).Children(func() {
+					ui.For(sess.tagCats, func(c oxibooru.TagCategory) string { return c.Name }, func(cat oxibooru.TagCategory) {
+						order := cat.Order
+						a.categoryRow(category{
+							name: cat.Name, color: cat.Color, usages: cat.Usages, order: &order, isDefault: cat.Default,
+							update: func(f oxibooru.CategoryFields) {
+								f.Version = cat.Version
+								a.do(func(ctx context.Context, cl *oxibooru.Client) error {
+									_, err := cl.UpdateTagCategory(ctx, cat.Name, f)
+									return err
+								}, a.refreshCategories)
+							},
+							makeDefault: func() {
+								a.do(func(ctx context.Context, cl *oxibooru.Client) error {
+									_, err := cl.SetDefaultTagCategory(ctx, cat.Name)
+									return err
+								}, a.refreshCategories)
+							},
+							remove: func() {
+								a.do(func(ctx context.Context, cl *oxibooru.Client) error {
+									return cl.DeleteTagCategory(ctx, cat.Name, cat.Version)
+								}, a.refreshCategories)
+							},
+						}, "tags", "tag_category")
+					})
 				})
-				if s.can("tag_category_create") {
-					a.newCategoryRow(c, "tag", &cp.newTag, func(name, color string) {
+				if sess.can("tag_category_create") {
+					a.newCategoryRow("tag", cp.newTag, func(name, color string) {
 						a.do(func(ctx context.Context, cl *oxibooru.Client) error {
-							order := len(s.tagCats) + 1
+							order := len(sess.tagCats.Peek()) + 1
 							_, err := cl.CreateTagCategory(ctx, oxibooru.CategoryFields{Name: &name, Color: &color, Order: &order})
 							return err
 						}, func() {
-							cp.newTag.name = ""
+							cp.newTag.name.Set("")
 							a.refreshCategories()
 						})
 					})
 				}
 			})
-			ui.Column(c).Gap(10).Children(func() {
-				ui.Text(c, "Pool Categories").FontSize(18).Bold()
-				card(c).Gap(0).Padding(0).Children(func() {
-					for i := range s.poolCats {
-						cat := s.poolCats[i]
-						a.categoryRow(c, cat.Name, cat.Color, cat.Usages, "pools", cat.Default, nil, func(f oxibooru.CategoryFields) {
-							f.Version = cat.Version
-							a.do(func(ctx context.Context, cl *oxibooru.Client) error {
-								_, err := cl.UpdatePoolCategory(ctx, cat.Name, f)
-								return err
-							}, a.refreshCategories)
-						}, func() {
-							a.do(func(ctx context.Context, cl *oxibooru.Client) error {
-								_, err := cl.SetDefaultPoolCategory(ctx, cat.Name)
-								return err
-							}, a.refreshCategories)
-						}, func() {
-							a.do(func(ctx context.Context, cl *oxibooru.Client) error {
-								return cl.DeletePoolCategory(ctx, cat.Name, cat.Version)
-							}, a.refreshCategories)
-						}, "pool_category")
-					}
+			ui.Column().Style(s.Gap(10)).Children(func() {
+				ui.Text("Pool Categories").Style(s.FontSize(18), bold)
+				card().Style(s.Gap(0), s.Padding(0)).Children(func() {
+					ui.For(sess.poolCats, func(c oxibooru.PoolCategory) string { return c.Name }, func(cat oxibooru.PoolCategory) {
+						a.categoryRow(category{
+							name: cat.Name, color: cat.Color, usages: cat.Usages, isDefault: cat.Default,
+							update: func(f oxibooru.CategoryFields) {
+								f.Version = cat.Version
+								a.do(func(ctx context.Context, cl *oxibooru.Client) error {
+									_, err := cl.UpdatePoolCategory(ctx, cat.Name, f)
+									return err
+								}, a.refreshCategories)
+							},
+							makeDefault: func() {
+								a.do(func(ctx context.Context, cl *oxibooru.Client) error {
+									_, err := cl.SetDefaultPoolCategory(ctx, cat.Name)
+									return err
+								}, a.refreshCategories)
+							},
+							remove: func() {
+								a.do(func(ctx context.Context, cl *oxibooru.Client) error {
+									return cl.DeletePoolCategory(ctx, cat.Name, cat.Version)
+								}, a.refreshCategories)
+							},
+						}, "pools", "pool_category")
+					})
 				})
-				if s.can("pool_category_create") {
-					a.newCategoryRow(c, "pool", &cp.newPool, func(name, color string) {
+				if sess.can("pool_category_create") {
+					a.newCategoryRow("pool", cp.newPool, func(name, color string) {
 						a.do(func(ctx context.Context, cl *oxibooru.Client) error {
 							_, err := cl.CreatePoolCategory(ctx, oxibooru.CategoryFields{Name: &name, Color: &color})
 							return err
 						}, func() {
-							cp.newPool.name = ""
+							cp.newPool.name.Set("")
 							a.refreshCategories()
 						})
 					})
@@ -114,58 +136,58 @@ func (a *App) categoriesView(c *ui.Context) {
 
 // categoryRow shows a category, editing its name, color and order in
 // place.
-func (a *App) categoryRow(c *ui.Context, name, css string, usages int, of string, isDefault bool, order *int,
-	update func(oxibooru.CategoryFields), makeDefault, remove func(), priv string) {
-	s := a.sess
-	t := c.Theme()
-	color := categoryColor(css, t)
-	ui.Row(c.Key(name)).Padding(10, 14).Gap(12).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-		well := ui.ColorWell(c.Key("color"), &color).Label("Color of " + name).Disabled(!s.can(priv + "_edit_color"))
-		if well.Changed() {
-			hex := hexColor(color)
-			update(oxibooru.CategoryFields{Color: &hex})
+func (a *App) categoryRow(cat category, of, priv string) {
+	sess := a.session()
+	color := ui.NewSignal(categoryColor(cat.color))
+	name := ui.NewSignal(cat.name)
+	ui.Watch(color.Get, func(c, _ s.Color) {
+		if hex := hexColor(c); hex != hexColor(categoryColor(cat.color)) {
+			cat.update(oxibooru.CategoryFields{Color: &hex})
 		}
-		newName := name
-		et := ui.EditableText(c.Key("name"), &newName).Label("Name").Grow(1).Bold().TextColor(color)
-		if !s.can(priv + "_edit_name") {
-			et.Disabled(true)
+	})
+	ui.Watch(name.Get, func(n, _ string) {
+		if nn := strings.TrimSpace(n); nn != "" && nn != cat.name {
+			cat.update(oxibooru.CategoryFields{Name: &nn})
 		}
-		if et.Changed() && strings.TrimSpace(newName) != "" && newName != name {
-			nn := strings.TrimSpace(newName)
-			update(oxibooru.CategoryFields{Name: &nn})
-		}
-		ui.Text(c, pluralize(usages, strings.TrimSuffix(of, "s"), of)).FontSize(12).TextColor(t.TextMuted).Width(90)
-		if order != nil {
-			v := float64(*order)
-			if ui.NumberInput(c.Key("order"), &v, -999, 999, 1).Width(90).Label("Order").Disabled(!s.can(priv + "_edit_order")).Changed() {
-				o := int(v)
-				update(oxibooru.CategoryFields{Order: &o})
-			}
-		}
-		ui.Row(c).Width(150).Gap(6).Justify(ui.End).AlignItems(ui.Center).Children(func() {
-			if isDefault {
-				ui.Badge(c, "Default")
-			} else if s.can(priv + "_set_default") {
-				if ui.Button(c.Key("default"), "Make Default").Clicked() {
-					makeDefault()
+	})
+	ui.Row().Style(s.Padding(10, 14), s.Gap(12), s.Align(s.Center), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border)).Children(func() {
+		ui.ColorWell(color).Label("Color of " + cat.name).Disabled(!sess.can(priv + "_edit_color"))
+		ui.EditableText(name).Label("Name").Disabled(!sess.can(priv+"_edit_name")).Style(grow, bold, s.TextColor(color.Get))
+		ui.Text(pluralize(cat.usages, strings.TrimSuffix(of, "s"), of)).Style(small, muted, s.Width(90))
+		if cat.order != nil {
+			order := ui.NewSignal(float64(*cat.order))
+			ui.Watch(order.Get, func(v, _ float64) {
+				if o := int(v); o != *cat.order {
+					cat.update(oxibooru.CategoryFields{Order: &o})
 				}
+			})
+			ui.NumberInput(order, -999, 999, 1).Label("Order").Disabled(!sess.can(priv + "_edit_order")).Style(s.Width(90))
+		}
+		ui.Row().Style(s.Width(150), s.Gap(6), s.Justify(s.End), s.Align(s.Center)).Children(func() {
+			if cat.isDefault {
+				ui.Badge("Default")
+			} else if sess.can(priv + "_set_default") {
+				ui.Button("Make Default").OnClick(cat.makeDefault)
 			}
-			if s.can(priv+"_delete") && !isDefault {
-				if iconButton(c.Key("rm"), iconTrash, "Delete "+name).Tooltip("Delete").Clicked() {
-					a.confirm("Delete the category "+name+"?", "Its "+of+" go to the default category.", "Delete", remove)
-				}
+			if sess.can(priv+"_delete") && !cat.isDefault {
+				iconButton(iconTrash, "Delete "+cat.name).Tooltip("Delete").OnClick(func() {
+					a.confirm("Delete the category "+cat.name+"?", "Its "+of+" go to the default category.", "Delete", cat.remove)
+				})
 			}
 		})
 	})
 }
 
-func (a *App) newCategoryRow(c *ui.Context, of string, nc *newCategory, create func(name, color string)) {
-	ui.Row(c.Key("new" + of)).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.ColorWell(c.Key("color"), &nc.color).Label("Color of the new category")
-		in := ui.TextInput(c.Key("name"), &nc.name).Placeholder("New " + of + " category").Label("Name of the new " + of + " category").Width(240)
-		ok := strings.TrimSpace(nc.name) != ""
-		if (ui.Button(c.Key("add"), "Add").Disabled(!ok).Clicked() || in.Submitted()) && ok {
-			create(strings.TrimSpace(nc.name), hexColor(nc.color))
+func (a *App) newCategoryRow(of string, nc newCategory, create func(name, color string)) {
+	ok := func() bool { return strings.TrimSpace(nc.name.Get()) != "" }
+	add := func() {
+		if ui.Untrack(ok) {
+			create(strings.TrimSpace(nc.name.Peek()), hexColor(nc.color.Peek()))
 		}
+	}
+	ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+		ui.ColorWell(nc.color).Label("Color of the new category")
+		ui.TextInput(nc.name).Placeholder("New " + of + " category").OnSubmit(add).Label("Name of the new " + of + " category").Style(s.Width(240))
+		ui.Button("Add").Disabled(func() bool { return !ok() }).OnClick(add)
 	})
 }

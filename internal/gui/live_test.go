@@ -28,70 +28,75 @@ func TestLiveApp(t *testing.T) {
 	a := h.app
 	h.shot("01-connect")
 
-	a.connect.url = server
+	a.connect.url.Set(server)
 	a.discover()
-	h.until("the server", func() bool { return a.connect.step == stepSignIn })
+	h.until("the server", func() bool { return a.connect.step.Peek() == stepSignIn })
 	h.shot("02-signin")
 
-	a.connect.user, a.connect.password = user, pass
+	a.connect.user.Set(user)
+	a.connect.password.Set(pass)
 	a.signIn(false)
-	h.until("signing in", func() bool { return a.sess != nil && a.sess.ready })
-	if a.sess.client.Credentials().Token == "" {
+	h.until("signing in", a.ready)
+	if a.session().client.Credentials().Token == "" {
 		t.Fatal("no token after signing in")
 	}
 
-	f := a.openFeed("")
-	h.until("the posts", func() bool { return len(f.posts) > 0 })
+	a.router.Push("/posts")
+	h.settle(0)
+	f := a.feedOf("")
+	h.until("the posts", func() bool { return len(f.posts.Peek()) > 0 })
 	h.settle(1500 * time.Millisecond)
 	h.shot("03-library")
 
-	first := f.posts[0]
-	f.cursor = 0
-	f.chosen.Add(first.ID)
-	h.until("the inspector", func() bool { return a.insp.post != nil && a.insp.post.ID == first.ID })
+	first := f.posts.Peek()[0]
+	f.cursor.Set(first.ID)
+	f.chosen.Replace(first.ID)
+	h.until("the inspector", func() bool { p := a.insp.post.Peek(); return p != nil && p.ID == first.ID })
 	h.settle(800 * time.Millisecond)
 	h.shot("04-inspector")
 
 	// Edit the tags in the inspector, and save.
 	tag := "maibooru_ui_" + strconv.FormatInt(time.Now().UnixNano()%1e6, 10)
-	a.insp.draft.tags = append(a.insp.draft.tags, tag)
+	a.insp.draft.tags.Update(func(tags []string) []string { return append(slices.Clip(tags), tag) })
 	a.insp.save(a)
-	h.until("saving", func() bool { return !a.insp.saving })
-	if !slices.Contains(a.insp.post.TagNames(), tag) {
-		t.Errorf("tags after saving: %v", a.insp.post.TagNames())
+	h.until("saving", func() bool { return !a.insp.saving.Peek() })
+	if names := a.insp.post.Peek().TagNames(); !slices.Contains(names, tag) {
+		t.Errorf("tags after saving: %v", names)
 	}
 
 	// Several chosen: the bulk editor.
-	for _, p := range f.posts[1:4] {
+	for _, p := range f.posts.Peek()[1:4] {
 		f.chosen.Add(p.ID)
 	}
 	h.settle(500 * time.Millisecond)
 	h.shot("05-bulk")
-	f.chosen.Clear()
-	f.chosen.Add(first.ID)
+	f.chosen.Replace(first.ID)
 
 	a.openPost(f, first.ID)
-	h.until("the viewer", func() bool {
-		m := a.viewer.media
-		return m != nil && (m.image != nil || m.player != nil || m.thumbOnly)
-	})
-	a.viewer.showPanel = true
+	shown := func() bool {
+		m := a.viewer.media.Peek()
+		return m != nil && m.state.Peek() != ""
+	}
+	h.until("the viewer", shown)
+	a.viewer.showPanel.Set(true)
 	h.settle(500 * time.Millisecond)
 	h.shot("06-viewer")
 
 	// An animation plays as a video of its frames, and a video with the
 	// system's media framework.
 	for _, typ := range []oxibooru.PostType{oxibooru.TypeAnimation, oxibooru.TypeVideo} {
-		i := slices.IndexFunc(f.posts, func(p oxibooru.Post) bool { return p.Type == typ })
+		posts := f.posts.Peek()
+		i := slices.IndexFunc(posts, func(p oxibooru.Post) bool { return p.Type == typ })
 		if i < 0 {
 			continue
 		}
-		a.openPost(f, f.posts[i].ID)
+		a.openPost(f, posts[i].ID)
 		h.until("the "+string(typ), func() bool {
-			return a.viewer.media != nil && (a.viewer.media.player != nil || a.viewer.media.thumbOnly)
+			m := a.viewer.media.Peek()
+			return m != nil && m.postID == posts[i].ID && (m.state.Peek() == "player" || m.state.Peek() == "thumb")
 		})
-		if typ == oxibooru.TypeAnimation && a.viewer.media.player == nil {
-			t.Errorf("the animation doesn't play: %v", a.viewer.media.err)
+		if m := a.viewer.media.Peek(); typ == oxibooru.TypeAnimation && m.player == nil {
+			t.Errorf("the animation doesn't play: %v", m.err)
 		}
 		h.settle(1500 * time.Millisecond)
 		h.shot("06-" + string(typ))
@@ -111,18 +116,19 @@ func TestLiveApp(t *testing.T) {
 	h.shot("07-search")
 
 	a.router.Push("/tags")
-	h.until("the tags", func() bool { return len(a.tags.pg.items) > 0 })
-	a.editTag(&a.tags.pg.items[0])
+	h.until("the tags", func() bool { return len(a.tags.pg.items.Peek()) > 0 })
+	a.editTag(&a.tags.pg.items.Peek()[0])
 	h.settle(800 * time.Millisecond)
 	h.shot("08-tags")
 
 	a.router.Push("/pools")
-	h.until("the pools", func() bool { return a.pools.pg.started && !a.pools.pg.loading })
+	h.until("the pools", func() bool { return a.pools.pg.started && !a.pools.pg.loading.Peek() })
 	h.settle(1000 * time.Millisecond)
 	h.shot("09-pools")
-	if len(a.pools.pg.items) > 0 {
-		a.router.Push("/pool/" + strconv.FormatInt(a.pools.pg.items[0].ID, 10))
-		h.until("the pool", func() bool { return a.pools.detail.pool != nil })
+	if pools := a.pools.pg.items.Peek(); len(pools) > 0 {
+		id := pools[0].ID
+		a.router.Push("/pool/" + strconv.FormatInt(id, 10))
+		h.until("the pool", func() bool { pd := a.pools.details[id]; return pd != nil && pd.pool.Peek() != nil })
 		h.settle(1000 * time.Millisecond)
 		h.shot("10-pool")
 	}
@@ -132,16 +138,16 @@ func TestLiveApp(t *testing.T) {
 	h.shot("11-categories")
 
 	a.router.Push("/history")
-	h.until("the history", func() bool { return len(a.history.pg.items) > 0 })
+	h.until("the history", func() bool { return len(a.history.pg.items.Peek()) > 0 })
 	h.shot("12-history")
 
 	a.router.Push("/user/" + user)
-	h.until("the account", func() bool { return a.account.user != nil })
+	h.until("the account", func() bool { return a.account != nil && a.account.user.Peek() != nil })
 	h.settle(500 * time.Millisecond)
 	h.shot("13-account")
 
 	a.router.Push("/")
-	h.until("the overview", func() bool { return len(a.home.recent) > 0 })
+	h.until("the overview", func() bool { o := a.home.ov.Peek(); return o != nil && len(o.recent) > 0 })
 	h.settle(1000 * time.Millisecond)
 	h.shot("14-overview")
 
@@ -163,15 +169,15 @@ func TestLiveApp(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.received(drop)
-	if a.router.Path() != "/uploads" || len(a.up.items) != 1 {
-		t.Fatalf("after the drop: page %s, %d uploads", a.router.Path(), len(a.up.items))
+	if a.router.Path() != "/uploads" || len(a.up.items.Peek()) != 1 {
+		t.Fatalf("after the drop: page %s, %d uploads", a.router.Path(), len(a.up.items.Peek()))
 	}
-	a.up.tags = []string{"maibooru_upload_test"}
+	a.up.tags.Set([]string{"maibooru_upload_test"})
 	h.settle(300 * time.Millisecond)
 	h.shot("15-uploads")
 	a.up.start()
-	h.until("the upload", func() bool { return !a.up.running })
-	it := a.up.items[0]
+	h.until("the upload", func() bool { return !a.up.running.Peek() })
+	it := a.up.items.Peek()[0]
 	if it.state != upDone || it.post == nil {
 		t.Fatalf("upload state %d: %v", it.state, it.err)
 	}
@@ -181,8 +187,9 @@ func TestLiveApp(t *testing.T) {
 	// The same file again is a duplicate.
 	a.up.addFiles([]string{file})
 	a.up.start()
-	h.until("the second upload", func() bool { return !a.up.running })
-	if last := a.up.items[len(a.up.items)-1]; last.state != upDuplicate || last.exact == nil || last.exact.ID != it.post.ID {
+	h.until("the second upload", func() bool { return !a.up.running.Peek() })
+	items := a.up.items.Peek()
+	if last := items[len(items)-1]; last.state != upDuplicate || last.exact == nil || last.exact.ID != it.post.ID {
 		t.Errorf("second upload: state %d, exact %v", last.state, last.exact)
 	}
 
@@ -200,7 +207,7 @@ func TestLiveApp(t *testing.T) {
 
 	a.signOut()
 	h.settle(300 * time.Millisecond)
-	if a.sess != nil || a.connect.step != stepSignIn {
-		t.Errorf("after signing out: session %v, step %d", a.sess != nil, a.connect.step)
+	if a.session() != nil || a.connect.step.Peek() != stepSignIn {
+		t.Errorf("after signing out: session %v, step %d", a.session() != nil, a.connect.step.Peek())
 	}
 }

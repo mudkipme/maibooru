@@ -8,16 +8,27 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
 )
 
 type historyPage struct {
-	kind string
-	op   string
-	user string
-	pg   pager[oxibooru.Snapshot]
-	list ui.ListState
+	kind *ui.Signal[string]
+	op   *ui.Signal[string]
+	user *ui.Signal[string]
+	pg   *pager[oxibooru.Snapshot]
+}
+
+func newHistoryPage() *historyPage {
+	return &historyPage{
+		kind: ui.NewSignal(snapshotKinds[0].label),
+		op:   ui.NewSignal(snapshotOps[0]),
+		user: ui.NewSignal(""),
+		pg: newPager(func(ctx context.Context, cl *oxibooru.Client, s oxibooru.Search) (*oxibooru.Page[oxibooru.Snapshot], error) {
+			return cl.Snapshots(ctx, s)
+		}),
+	}
 }
 
 func (hp *historyPage) reload(a *App) { hp.pg.reload(a) }
@@ -29,99 +40,96 @@ var snapshotKinds = []struct{ label, value string }{
 
 var snapshotOps = []string{"Any Change", "created", "modified", "deleted", "merged"}
 
-func (a *App) historyView(c *ui.Context) {
-	hp := &a.history
-	t := c.Theme()
-	if hp.pg.fetch == nil {
-		hp.pg.fetch = func(ctx context.Context, cl *oxibooru.Client, s oxibooru.Search) (*oxibooru.Page[oxibooru.Snapshot], error) {
-			return cl.Snapshots(ctx, s)
+func (hp *historyPage) query() string {
+	var q []string
+	for _, k := range snapshotKinds {
+		if k.label == hp.kind.Get() && k.value != "" {
+			q = append(q, "type:"+k.value)
 		}
 	}
-	var q []string
-	if hp.kind != "" {
-		q = append(q, "type:"+hp.kind)
+	if op := hp.op.Get(); op != "" && op != snapshotOps[0] {
+		q = append(q, "operation:"+op)
 	}
-	if hp.op != "" && hp.op != snapshotOps[0] {
-		q = append(q, "operation:"+hp.op)
-	}
-	if u := strings.TrimSpace(hp.user); u != "" {
+	if u := strings.TrimSpace(hp.user.Get()); u != "" {
 		q = append(q, "user:"+oxibooru.Escape(u))
 	}
-	hp.pg.search(a, strings.Join(q, " "))
-	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Padding(8, 12).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+	return strings.Join(q, " ")
+}
+
+func (a *App) historyView() {
+	hp := a.history
+	ui.Watch(hp.query, func(q, _ string) { hp.pg.search(a, q) })
+	hp.pg.follow(a)
+	ui.Column().Style(fill).Children(func() {
+		ui.Row().Style(s.Padding(8, 12), s.Gap(8), s.Align(s.Center), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border)).Children(func() {
 			labels := make([]string, len(snapshotKinds))
-			kind := "Everything"
 			for i, k := range snapshotKinds {
 				labels[i] = k.label
-				if k.value == hp.kind {
-					kind = k.label
+			}
+			ui.Select(hp.kind, labels).Label("Kind")
+			ui.Select(hp.op, snapshotOps).Label("Change")
+			ui.TextInput(hp.user).Search().Placeholder("By user").Label("By user").Style(s.Width(180))
+			ui.Spacer()
+			ui.Text(func() string { return pluralize(hp.pg.total.Get(), "change", "changes") }).Style(muted, oneLine)
+		})
+		ui.Show(func() bool { return hp.pg.err.Get() != nil && len(hp.pg.items.Get()) == 0 }, func() {
+			ui.Text(func() string {
+				if err := hp.pg.err.Get(); err != nil {
+					return err.Error()
 				}
+				return ""
+			}).Style(s.TextColor(s.Palette.Danger), s.Padding(16))
+		}, func() {
+			key := func(sn oxibooru.Snapshot) string {
+				return sn.Type + "/" + sn.ResourceID() + "@" + sn.Time.String() + sn.Operation
 			}
-			if ui.Select(c.Key("kind"), &kind, labels).Label("Kind").Changed() {
-				hp.kind = snapshotKinds[slices.Index(labels, kind)].value
-			}
-			op := cmpOr(hp.op, snapshotOps[0])
-			if ui.Select(c.Key("op"), &op, snapshotOps).Label("Change").Changed() {
-				hp.op = op
-			}
-			ui.SearchField(c.Key("user"), &hp.user).Placeholder("By user").Label("By user").Width(180)
-			ui.Spacer(c)
-			ui.Text(c, pluralize(hp.pg.total, "change", "changes")).TextColor(t.TextMuted).SingleLine()
+			ui.List(hp.pg.items, key, func(sn oxibooru.Snapshot, _ ui.ListRow) {
+				a.snapshotRow(&sn)
+			}).Label("Changes").Style(grow).TrackScroll(hp.pg.scroll)
 		})
-		if hp.pg.err != nil && len(hp.pg.items) == 0 {
-			ui.Text(c, hp.pg.err.Error()).TextColor(t.Danger).Padding(16)
-			return
-		}
-		ui.List(c.Key("snapshots"), &hp.list, len(hp.pg.items), func(i int) {
-			hp.pg.near(a, i)
-			a.snapshotRow(c, &hp.pg.items[i])
-		}).Grow(1).Label("Changes")
 	})
 }
 
-func (a *App) snapshotRow(c *ui.Context, s *oxibooru.Snapshot) {
-	t := c.Theme()
-	ui.Column(c).Padding(10, 16).Gap(4).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Baseline).Children(func() {
+func (a *App) snapshotRow(sn *oxibooru.Snapshot) {
+	ui.Column().Style(s.Padding(10, 16), s.Gap(4), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border)).Children(func() {
+		ui.Row().Style(s.Gap(6), s.Align(s.Baseline)).Children(func() {
 			who := "Someone"
-			if s.User != nil {
-				who = s.User.Name
+			if sn.User != nil {
+				who = sn.User.Name
 			}
-			ui.Text(c, who).Bold()
-			ui.Text(c, s.Operation).TextColor(opColor(s.Operation, t))
-			kind := strings.ReplaceAll(s.Type, "_", " ")
-			id := s.ResourceID()
-			ui.Text(c, kind).TextColor(t.TextMuted)
-			switch s.Type {
+			ui.Text(who).Style(bold)
+			ui.Text(sn.Operation).Style(s.TextColor(opColor(sn.Operation)))
+			id := sn.ResourceID()
+			ui.Text(strings.ReplaceAll(sn.Type, "_", " ")).Style(muted)
+			switch sn.Type {
 			case "post":
-				ui.Link(c, "#"+id, "/post/"+id)
+				ui.Link("#"+id, "/post/"+id)
 			case "pool":
-				ui.Link(c, "#"+id, "/pool/"+id)
+				ui.Link("#"+id, "/pool/"+id)
 			case "tag":
-				ui.Link(c, id, postsURL(tagQuery(id)))
+				ui.Link(id, postsURL(tagQuery(id)))
 			default:
-				ui.Text(c, id)
+				ui.Text(id)
 			}
-			ui.Spacer(c)
-			ui.Text(c, formatTime(s.Time)).FontSize(12).TextColor(t.TextMuted)
+			ui.Spacer()
+			ui.Text(formatTime(sn.Time)).Style(small, muted)
 		})
-		for _, line := range describeSnapshot(s) {
-			ui.Text(c, line).FontSize(12).TextColor(t.TextMuted).MaxLines(3)
+		for _, line := range describeSnapshot(sn) {
+			ui.Text(line).Style(small, muted, s.MaxLines(3))
 		}
 	})
 }
 
-func opColor(op string, t *ui.Theme) ui.Color {
+func opColor(op string) s.Color {
 	switch op {
 	case "created":
-		return t.Success
+		return s.Palette.Success
 	case "deleted":
-		return t.Danger
+		return s.Palette.Danger
 	case "merged":
-		return t.Warning
+		return s.Palette.Warning
 	}
-	return t.Accent
+	return s.Palette.Accent
 }
 
 // describeSnapshot writes what a snapshot changed, a line a field.

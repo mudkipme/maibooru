@@ -8,133 +8,162 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
+	"github.com/mudkipme/maibooru/internal/settings"
 )
 
 type usersPage struct {
-	search string
-	help   bool
-	pg     pager[oxibooru.User]
-	list   ui.ListState
-	row    int
+	search *ui.Signal[string]
+	pg     *pager[oxibooru.User]
+	row    *ui.Signal[string]
+}
+
+func newUsersPage() *usersPage {
+	return &usersPage{
+		search: ui.NewSignal(""),
+		pg: newPager(func(ctx context.Context, cl *oxibooru.Client, s oxibooru.Search) (*oxibooru.Page[oxibooru.User], error) {
+			return cl.Users(ctx, s)
+		}),
+		row: ui.NewSignal(""),
+	}
 }
 
 func (up *usersPage) reload(a *App) { up.pg.reload(a) }
 
-func (a *App) usersView(c *ui.Context) {
-	up := &a.users
-	t := c.Theme()
-	if up.pg.fetch == nil {
-		up.row = -1
-		up.pg.fetch = func(ctx context.Context, cl *oxibooru.Client, s oxibooru.Search) (*oxibooru.Page[oxibooru.User], error) {
-			return cl.Users(ctx, s)
-		}
-	}
-	q := strings.TrimSpace(up.search)
+func (up *usersPage) query() string {
+	q := strings.TrimSpace(up.search.Get())
 	if q != "" && !strings.ContainsAny(q, "*:") {
 		q = "*" + oxibooru.Escape(q) + "*"
 	}
-	up.pg.search(a, strings.TrimSpace(q+" sort:name"))
-	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Padding(8, 12).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-			ui.SearchField(c.Key("q"), &up.search).Placeholder("Find users").Label("Find users").Width(240)
-			syntaxHelp(c, &up.help, userSyntax, &up.search)
-			ui.Spacer(c)
-			ui.Text(c, pluralize(up.pg.total, "user", "users")).TextColor(t.TextMuted).SingleLine()
+	return strings.TrimSpace(q + " sort:name")
+}
+
+func (a *App) usersView() {
+	up := a.users
+	sess := a.session()
+	ui.Watch(up.query, func(q, _ string) { up.pg.search(a, q) })
+	up.pg.follow(a)
+	ui.Column().Style(fill).Children(func() {
+		ui.Row().Style(s.Padding(8, 12), s.Gap(8), s.Align(s.Center), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border)).Children(func() {
+			ui.TextInput(up.search).Placeholder("Find users").Search().Label("Find users").Style(s.Width(240))
+			syntaxHelp(userSyntax, up.search)
+			ui.Spacer()
+			ui.Text(func() string { return pluralize(up.pg.total.Get(), "user", "users") }).Style(muted, oneLine)
 		})
-		if up.pg.err != nil && len(up.pg.items) == 0 {
-			ui.Text(c, up.pg.err.Error()).TextColor(t.Danger).Padding(16)
-			return
-		}
-		cols := []ui.TableColumn{
-			{Title: "Name", MinWidth: 160},
-			{Title: "Rank", Width: 120},
-			{Title: "Uploads", Width: 90, Align: ui.End},
-			{Title: "Comments", Width: 90, Align: ui.End},
-			{Title: "Joined", Width: 120},
-			{Title: "Last Seen", Width: 120},
-		}
-		up.list.Selected = &up.row
-		up.list.Key = func(i int) any { return up.pg.items[i].Name }
-		tbl := ui.Table(c.Key("users"), &up.list, cols, len(up.pg.items), func(row, col int) {
-			up.pg.near(a, row)
-			u := &up.pg.items[row]
-			switch col {
-			case 0:
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					pic, _ := netimage.Load(c, a.sess.client.DataURL(u.AvatarURL), netimage.Options{MaxSide: 64})
-					avatar(c, u.Name, pic, 22)
-					ui.Text(c, u.Name).SingleLine()
-				})
-			case 1:
-				ui.Text(c, string(u.Rank)).TextColor(t.TextMuted)
-			case 2:
-				ui.Text(c, formatCount(u.UploadedPostCount)).FontFeatures("tnum")
-			case 3:
-				ui.Text(c, formatCount(u.CommentCount)).FontFeatures("tnum")
-			case 4:
-				ui.Text(c, formatTime(u.CreationTime)).TextColor(t.TextMuted)
-			case 5:
-				ui.Text(c, formatTime(u.LastLoginTime)).TextColor(t.TextMuted)
+		ui.Show(func() bool { return up.pg.err.Get() != nil && len(up.pg.items.Get()) == 0 }, func() {
+			ui.Text(func() string {
+				if err := up.pg.err.Get(); err != nil {
+					return err.Error()
+				}
+				return ""
+			}).Style(s.TextColor(s.Palette.Danger), s.Padding(16))
+		}, func() {
+			cols := []ui.TableColumn{
+				{Title: "Name", MinWidth: 160},
+				{Title: "Rank", Width: 120},
+				{Title: "Uploads", Width: 90, Align: s.End},
+				{Title: "Comments", Width: 90, Align: s.End},
+				{Title: "Joined", Width: 120},
+				{Title: "Last Seen", Width: 120},
 			}
-		}).Grow(1).Label("Users")
-		if tbl.Submitted() && up.row >= 0 && up.row < len(up.pg.items) {
-			a.router.Push("/user/" + url.PathEscape(up.pg.items[up.row].Name))
-		}
+			userName := func(u oxibooru.User) string { return u.Name }
+			ui.Table(up.pg.items, userName, cols, func(u oxibooru.User, col int) {
+				switch col {
+				case 0:
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						avatar(func() string { return u.Name }, netimage.Load(sess.client.DataURL(u.AvatarURL), netimage.Options{MaxSide: 64}), 22)
+						ui.Text(u.Name).Style(oneLine)
+					})
+				case 1:
+					ui.Text(string(u.Rank)).Style(muted)
+				case 2:
+					ui.Text(formatCount(u.UploadedPostCount)).Style(tnum)
+				case 3:
+					ui.Text(formatCount(u.CommentCount)).Style(tnum)
+				case 4:
+					ui.Text(formatTime(u.CreationTime)).Style(muted)
+				case 5:
+					ui.Text(formatTime(u.LastLoginTime)).Style(muted)
+				}
+			}).Select(up.row).RowLabel(userName).OnActivate(func(u oxibooru.User) {
+				a.router.Push("/user/" + url.PathEscape(u.Name))
+			}).Label("Users").Style(grow, s.Width(s.Fill)).TrackScroll(up.pg.scroll)
+		})
 	})
 }
 
 // accountPage is the page of a user: theirs, or the account of the user
 // signed in, which they edit.
 type accountPage struct {
-	name    string
-	user    *oxibooru.User
-	err     error
-	gen     int
-	loading bool
+	name string
+	user *ui.Signal[*oxibooru.User]
+	err  *ui.Signal[error]
+	gen  int
 
-	newName  string
-	email    string
-	password string
-	rank     string
-	busy     bool
+	newName  *ui.Signal[string]
+	email    *ui.Signal[string]
+	password *ui.Signal[string]
+	rank     *ui.Signal[string]
+	busy     *ui.Signal[bool]
 
-	tokens       []oxibooru.UserToken
-	tokensErr    error
-	tokenNote    string
-	tokenExpires int
-	newToken     string
+	tokens       *ui.Signal[[]oxibooru.UserToken]
+	tokensErr    *ui.Signal[error]
+	tokenNote    *ui.Signal[string]
+	tokenExpires *ui.Signal[string]
+	newToken     *ui.Signal[string]
+}
+
+func newAccountPage(name string) *accountPage {
+	return &accountPage{
+		name:         name,
+		user:         ui.NewSignal[*oxibooru.User](nil),
+		err:          ui.NewSignal[error](nil),
+		newName:      ui.NewSignal(""),
+		email:        ui.NewSignal(""),
+		password:     ui.NewSignal(""),
+		rank:         ui.NewSignal(""),
+		busy:         ui.NewSignal(false),
+		tokens:       ui.NewSignalFunc[[]oxibooru.UserToken](nil, nil),
+		tokensErr:    ui.NewSignal[error](nil),
+		tokenNote:    ui.NewSignal(""),
+		tokenExpires: ui.NewSignal(tokenLifetimes[0].label),
+		newToken:     ui.NewSignal(""),
+	}
 }
 
 func (ap *accountPage) load(a *App) {
 	ap.gen++
 	gen, name := ap.gen, ap.name
-	ap.loading = true
 	async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.User, error) {
 		return cl.User(ctx, name, false)
 	}, func(u *oxibooru.User, err error) {
 		if gen != ap.gen {
 			return
 		}
-		ap.loading, ap.err = false, err
+		ap.err.Set(err)
 		if err == nil {
 			ap.setUser(u)
 		}
 	})
-	if a.sess.isMe(name) && a.sess.can("user_token_list_self") || a.sess.can("user_token_list_any") {
+	sess := a.session()
+	if sess.isMe(name) && sess.can("user_token_list_self") || sess.can("user_token_list_any") {
 		ap.loadTokens(a)
 	}
 }
 
 func (ap *accountPage) setUser(u *oxibooru.User) {
-	ap.user = u
-	ap.newName, ap.rank, ap.password = u.Name, string(u.Rank), ""
-	ap.email = ""
+	ap.user.Set(u)
+	ap.newName.Set(u.Name)
+	ap.rank.Set(string(u.Rank))
+	ap.password.Set("")
+	email := ""
 	if u.Email.Value != nil {
-		ap.email = *u.Email.Value
+		email = *u.Email.Value
 	}
+	ap.email.Set(email)
 }
 
 func (ap *accountPage) loadTokens(a *App) {
@@ -145,89 +174,105 @@ func (ap *accountPage) loadTokens(a *App) {
 		if name != ap.name {
 			return
 		}
-		ap.tokens, ap.tokensErr = tokens, err
+		ap.tokens.Set(tokens)
+		ap.tokensErr.Set(err)
 	})
 }
 
-func (a *App) userView(c *ui.Context, name string) {
-	ap := &a.account
-	t := c.Theme()
-	s := a.sess
-	if ap.name != name {
-		*ap = accountPage{name: name, gen: ap.gen}
-		ap.load(a)
+// userChanged shows a user as the server returned them, on their page and
+// as the user signed in.
+func (a *App) userChanged(ap *accountPage, u *oxibooru.User) {
+	ap.setUser(u)
+	if sess := a.session(); sess.isMe(u.Name) {
+		sess.user.Set(u)
 	}
-	u := ap.user
-	if u == nil {
-		ui.Column(c).Fill().Center().Children(func() {
-			if ap.err != nil {
-				ui.Text(c, ap.err.Error()).TextColor(t.Danger)
-			} else {
-				ui.Spinner(c)
-			}
-		})
-		return
-	}
-	me := s.isMe(u.Name)
+}
+
+func (a *App) userView(name string) {
+	ap := newAccountPage(name)
+	a.account = ap
+	ap.load(a)
+	ui.DynamicOn(ap.user.Get, func(u *oxibooru.User) {
+		if u == nil {
+			ui.Column().Style(fill, centered).Children(func() {
+				ui.Show(func() bool { return ap.err.Get() != nil }, func() {
+					ui.Text(func() string {
+						if err := ap.err.Get(); err != nil {
+							return err.Error()
+						}
+						return ""
+					}).Style(s.TextColor(s.Palette.Danger))
+				}, func() { ui.Spinner() })
+			})
+			return
+		}
+		a.userPage(ap, u)
+	})
+}
+
+func (a *App) userPage(ap *accountPage, u *oxibooru.User) {
+	sess := a.session()
+	me := sess.isMe(u.Name)
 	self := func(priv string) bool {
 		if me {
-			return s.can("user_edit_self_" + priv)
+			return sess.can("user_edit_self_" + priv)
 		}
-		return s.can("user_edit_any_" + priv)
+		return sess.can("user_edit_any_" + priv)
 	}
-	ui.Scroll(c.Key("user")).Fill().Children(func() {
-		ui.Column(c).Padding(24).Gap(22).MaxWidth(720).Children(func() {
-			ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
-				pic, _ := netimage.Load(c, s.client.DataURL(u.AvatarURL), netimage.Options{MaxSide: 256})
-				avatar(c, u.Name, pic, 72)
-				ui.Column(c).Gap(4).Grow(1).Children(func() {
-					ui.Text(c, u.Name).FontSize(22).Bold()
-					ui.Text(c, string(u.Rank)+" · joined "+formatTime(u.CreationTime)+" · last seen "+formatTime(u.LastLoginTime)).TextColor(t.TextMuted)
+	ui.ScrollView().Style(fill).Children(func() {
+		ui.Column().Style(s.Padding(24), s.Gap(22), s.MaxWidth(720)).Children(func() {
+			ui.Row().Style(s.Gap(16), s.Align(s.Center)).Children(func() {
+				avatar(func() string { return u.Name }, netimage.Load(sess.client.DataURL(u.AvatarURL), netimage.Options{MaxSide: 256}), 72)
+				ui.Column().Style(s.Gap(4), grow).Children(func() {
+					ui.Text(u.Name).Style(s.FontSize(22), bold)
+					ui.Text(string(u.Rank) + " · joined " + formatTime(u.CreationTime) + " · last seen " + formatTime(u.LastLoginTime)).Style(muted)
 				})
 				if self("avatar") {
-					ui.Column(c).Gap(6).AlignItems(ui.End).Children(func() {
-						if ui.Button(c, "Change Picture…").Clicked() {
-							a.changeAvatar(u)
-						}
-						if u.AvatarStyle != "gravatar" && ui.Link(c, "Use Gravatar", "").FontSize(12).Clicked() {
-							a.useGravatar(u)
+					ui.Column().Style(s.Gap(6), s.Align(s.End)).Children(func() {
+						ui.Button("Change Picture…").OnClick(func() { a.changeAvatar(ap, u) })
+						if u.AvatarStyle != "gravatar" {
+							ui.Link("Use Gravatar", "").OnClick(func() { a.useGravatar(ap, u) }).Style(s.FontSize(12))
 						}
 					})
 				}
 			})
-			ui.Row(c).Gap(10).Wrap().Children(func() {
+			ui.Row().Style(s.Gap(10), s.Wrap(true)).Children(func() {
 				stat := func(label string, n int, q string) {
-					b := ui.ButtonBase(c.Key(label)).Column().Padding(10, 16).Radius(t.Radius+2).Background(t.Surface).Border(1, t.Border).Gap(2)
-					if b.Hovered() {
-						b.Background(t.SurfaceHover)
-					}
+					b := ui.ButtonBase().Label(label).Style(s.Padding(10, 16), s.Radius(radius+2), s.Background(s.Palette.Surface),
+						s.Hover(s.Background(s.Palette.SurfaceHover)), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Gap(2))
 					b.Children(func() {
-						ui.Text(c, formatCount(n)).FontSize(20).Bold().FontFeatures("tnum")
-						ui.Text(c, label).FontSize(12).TextColor(t.TextMuted)
+						ui.Text(formatCount(n)).Style(s.FontSize(20), bold, tnum)
+						ui.Text(label).Style(small, muted)
 					})
-					if b.Clicked() && q != "" {
-						a.router.Push(postsURL(q))
+					if q != "" {
+						b.OnClick(func() { a.router.Push(postsURL(q)) })
 					}
 				}
 				stat("Uploads", u.UploadedPostCount, "uploader:"+oxibooru.Escape(u.Name))
 				stat("Favorites", u.FavoritePostCount, "fav:"+oxibooru.Escape(u.Name))
 				stat("Comments", u.CommentCount, "comment:"+oxibooru.Escape(u.Name))
+				mine := func(q string) string {
+					if me {
+						return q
+					}
+					return ""
+				}
 				if !u.LikedPostCount.Hidden {
-					stat("Liked", u.LikedPostCount.Value, map[bool]string{true: "special:liked", false: ""}[me])
+					stat("Liked", u.LikedPostCount.Value, mine("special:liked"))
 				}
 				if !u.DislikedPostCount.Hidden {
-					stat("Disliked", u.DislikedPostCount.Value, map[bool]string{true: "special:disliked", false: ""}[me])
+					stat("Disliked", u.DislikedPostCount.Value, mine("special:disliked"))
 				}
 			})
 			if self("name") || self("email") || self("pass") || self("rank") {
-				a.userEditor(c, u, self)
+				a.userEditor(ap, u, self)
 			}
-			if me && s.can("user_token_list_self") || s.can("user_token_list_any") {
-				a.tokensView(c, u)
+			if me && sess.can("user_token_list_self") || sess.can("user_token_list_any") {
+				a.tokensView(ap, u)
 			}
-			if me && s.can("user_delete_self") || !me && s.can("user_delete_any") {
-				section(c, "Delete Account", func() {
-					if ui.Button(c, "Delete Account…").TextColor(t.Danger).Clicked() {
+			if me && sess.can("user_delete_self") || !me && sess.can("user_delete_any") {
+				section("Delete Account", func() {
+					ui.Button("Delete Account…").Style(s.TextColor(s.Palette.Danger)).OnClick(func() {
 						target := *u
 						a.confirm("Delete the account "+target.Name+"?", "Their posts stay. This can't be undone.", "Delete", func() {
 							a.do(func(ctx context.Context, cl *oxibooru.Client) error {
@@ -241,92 +286,84 @@ func (a *App) userView(c *ui.Context, name string) {
 								a.router.Replace("/users")
 							})
 						})
-					}
+					})
 				})
 			}
 		})
 	})
 }
 
-func (a *App) userEditor(c *ui.Context, u *oxibooru.User, can func(string) bool) {
-	ap := &a.account
-	s := a.sess
-	section(c, "Account", func() {
-		card(c).Children(func() {
-			ui.Form(c, func() {
+func (a *App) userEditor(ap *accountPage, u *oxibooru.User, can func(string) bool) {
+	sess := a.session()
+	section("Account", func() {
+		card().Children(func() {
+			ui.Form(func() {
 				if can("name") {
-					ui.Field(c, "Name", func() { ui.TextInput(c.Key("name"), &ap.newName).Width(300) })
+					ui.Field("Name", func() { ui.TextInput(ap.newName).Style(s.Width(300)) })
 				}
 				if can("email") && !u.Email.Hidden {
-					ui.Field(c, "Email", func() { ui.TextInput(c.Key("email"), &ap.email).Width(300) })
+					ui.Field("Email", func() { ui.TextInput(ap.email).Style(s.Width(300)) })
 				}
 				if can("pass") {
-					ui.Field(c, "New password", func() {
-						ui.TextInput(c.Key("pass"), &ap.password).Password().Placeholder("Unchanged").Width(300).Autofill(ui.AutofillNewPassword)
+					ui.Field("New password", func() {
+						ui.TextInput(ap.password).Password(true).Placeholder("Unchanged").Autofill(ui.AutofillNewPassword).Style(s.Width(300))
 					})
 				}
 				if can("rank") {
 					var ranks []string
 					for _, r := range oxibooru.Ranks[1:] {
-						if r != oxibooru.Nobody && r.Level() <= s.rank().Level() {
+						if r != oxibooru.Nobody && r.Level() <= sess.rank().Level() {
 							ranks = append(ranks, string(r))
 						}
 					}
-					ui.Field(c, "Rank", func() { ui.Select(c.Key("rank"), &ap.rank, ranks).Width(300) })
+					ui.Field("Rank", func() { ui.Select(ap.rank, ranks).Style(s.Width(300)) })
 				}
 			})
-			ui.Row(c).Justify(ui.End).Children(func() {
-				if ui.PrimaryButton(c, "Save").Disabled(ap.busy).Clicked() {
-					a.saveUser(u)
-				}
+			ui.Row().Style(s.Justify(s.End)).Children(func() {
+				ui.PrimaryButton("Save").Disabled(ap.busy.Get).OnClick(func() { a.saveUser(ap, u) })
 			})
 		})
 	})
 }
 
-func (a *App) saveUser(u *oxibooru.User) {
-	ap := &a.account
+func (a *App) saveUser(ap *accountPage, u *oxibooru.User) {
 	f := oxibooru.UserFields{Version: u.Version}
-	if n := strings.TrimSpace(ap.newName); n != "" && n != u.Name {
+	if n := strings.TrimSpace(ap.newName.Peek()); n != "" && n != u.Name {
 		f.Name = &n
 	}
 	old := ""
 	if u.Email.Value != nil {
 		old = *u.Email.Value
 	}
-	if e := strings.TrimSpace(ap.email); e != old && !u.Email.Hidden {
+	if e := strings.TrimSpace(ap.email.Peek()); e != old && !u.Email.Hidden {
 		f.Email = &e
 	}
-	if ap.password != "" {
-		p := ap.password
+	if p := ap.password.Peek(); p != "" {
 		f.Password = &p
 	}
-	if r := oxibooru.Rank(ap.rank); r != u.Rank && r != "" {
+	if r := oxibooru.Rank(ap.rank.Peek()); r != u.Rank && r != "" {
 		f.Rank = &r
 	}
-	ap.busy = true
-	name, me := u.Name, a.sess.isMe(u.Name)
+	ap.busy.Set(true)
+	sess := a.session()
+	name, me := u.Name, sess.isMe(u.Name)
 	async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.User, error) {
 		return cl.UpdateUser(ctx, name, f)
 	}, func(nu *oxibooru.User, err error) {
-		ap.busy = false
+		ap.busy.Set(false)
 		if err != nil {
 			a.fail(err)
 			return
 		}
-		ap.setUser(nu)
+		a.userChanged(ap, nu)
 		a.toast("Saved")
-		if me {
-			a.sess.user = nu
-			if nu.Name != name {
-				// The token belongs to the new name now.
-				creds := a.sess.client.Credentials()
-				creds.User = nu.Name
-				a.sess.client.SetCredentials(creds)
-				a.sess.profile.User = nu.Name
-				a.s.PutProfile(a.sess.profile)
-				a.save()
-			}
+		if me && nu.Name != name {
+			// The token belongs to the new name now.
+			creds := sess.client.Credentials()
+			creds.User = nu.Name
+			sess.client.SetCredentials(creds)
+			sess.profile.User = nu.Name
+			a.setting(func(st *settings.Settings) { st.PutProfile(sess.profile) })
 		}
 		if nu.Name != name {
 			ap.name = nu.Name
@@ -336,7 +373,7 @@ func (a *App) saveUser(u *oxibooru.User) {
 }
 
 // useGravatar shows the picture Gravatar has for the user's email.
-func (a *App) useGravatar(u *oxibooru.User) {
+func (a *App) useGravatar(ap *accountPage, u *oxibooru.User) {
 	name, version, style := u.Name, u.Version, "gravatar"
 	async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.User, error) {
 		return cl.UpdateUser(ctx, name, oxibooru.UserFields{Version: version, AvatarStyle: &style})
@@ -345,15 +382,12 @@ func (a *App) useGravatar(u *oxibooru.User) {
 			a.fail(err)
 			return
 		}
-		a.account.setUser(nu)
-		if a.sess.isMe(nu.Name) {
-			a.sess.user = nu
-		}
+		a.userChanged(ap, nu)
 	})
 }
 
 // changeAvatar uploads a picture as the user's avatar.
-func (a *App) changeAvatar(u *oxibooru.User) {
+func (a *App) changeAvatar(ap *accountPage, u *oxibooru.User) {
 	desk := a.opts.Desktop
 	if desk == nil {
 		return
@@ -388,11 +422,8 @@ func (a *App) changeAvatar(u *oxibooru.User) {
 					a.fail(err)
 					return
 				}
-				netimage.Forget(a.sess.client.DataURL(nu.AvatarURL))
-				a.account.setUser(nu)
-				if a.sess.isMe(nu.Name) {
-					a.sess.user = nu
-				}
+				netimage.Forget(a.session().client.DataURL(nu.AvatarURL))
+				a.userChanged(ap, nu)
 			})
 		})
 	}()
@@ -403,99 +434,100 @@ var tokenLifetimes = []struct {
 	d     time.Duration
 }{{"Never expires", 0}, {"1 week", 7 * 24 * time.Hour}, {"1 month", 30 * 24 * time.Hour}, {"1 year", 365 * 24 * time.Hour}}
 
-func (a *App) tokensView(c *ui.Context, u *oxibooru.User) {
-	ap := &a.account
-	s := a.sess
-	t := c.Theme()
-	me := s.isMe(u.Name)
-	current := s.client.Credentials().Token
-	section(c, "Tokens", func() {
-		ui.Text(c, "Tokens sign apps in for "+u.Name+" without the password.").TextColor(t.TextMuted)
-		if ap.tokensErr != nil {
-			ui.Text(c, ap.tokensErr.Error()).TextColor(t.Danger)
+func (a *App) tokensView(ap *accountPage, u *oxibooru.User) {
+	sess := a.session()
+	me := sess.isMe(u.Name)
+	current := sess.client.Credentials().Token
+	edit := me && sess.can("user_token_edit_self") || sess.can("user_token_edit_any")
+	del := me && sess.can("user_token_delete_self") || sess.can("user_token_delete_any")
+	updated := func(_ *oxibooru.UserToken, err error) {
+		if err != nil {
+			a.fail(err)
 		}
-		card(c).Gap(0).Padding(0).Children(func() {
-			if len(ap.tokens) == 0 {
-				ui.Text(c, "No tokens").TextColor(t.TextMuted).Padding(12)
-			}
-			for i := range ap.tokens {
-				tok := ap.tokens[i]
-				ui.Row(c.Key(tok.Token)).Padding(10, 14).Gap(10).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-					ui.Icon(c, iconKey).TextColor(t.TextMuted)
-					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						note := tok.Note
-						edit := me && s.can("user_token_edit_self") || s.can("user_token_edit_any")
-						et := ui.EditableText(c.Key("note"), &note).Label("Note of the token").Disabled(!edit)
-						if et.Changed() {
-							name, token, version, n := u.Name, tok.Token, tok.Version, note
+		ap.loadTokens(a)
+	}
+	section("Tokens", func() {
+		ui.Text("Tokens sign apps in for " + u.Name + " without the password.").Style(muted)
+		ui.Show(func() bool { return ap.tokensErr.Get() != nil }, func() {
+			ui.Text(func() string {
+				if err := ap.tokensErr.Get(); err != nil {
+					return err.Error()
+				}
+				return ""
+			}).Style(s.TextColor(s.Palette.Danger))
+		})
+		card().Style(s.Gap(0), s.Padding(0)).Children(func() {
+			ui.Show(func() bool { return len(ap.tokens.Get()) == 0 }, func() {
+				ui.Text("No tokens").Style(muted, s.Padding(12))
+			})
+			ui.For(ap.tokens, func(t oxibooru.UserToken) string { return t.Token + "@" + t.LastEditTime.String() }, func(tok oxibooru.UserToken) {
+				ui.Row().Style(s.Padding(10, 14), s.Gap(10), s.Align(s.Center), s.BorderWidth(s.Pad(0, 0, 1, 0)), s.BorderColor(s.Palette.Border)).Children(func() {
+					ui.Icon(iconKey).Style(muted)
+					ui.Column().Style(grow, s.MinWidth(0)).Children(func() {
+						note := ui.NewSignal(tok.Note)
+						ui.Watch(note.Get, func(n, _ string) {
+							if n == tok.Note {
+								return
+							}
+							name, token, version := u.Name, tok.Token, tok.Version
 							async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.UserToken, error) {
 								return cl.UpdateUserToken(ctx, name, token, oxibooru.TokenFields{Version: version, Note: &n})
-							}, func(_ *oxibooru.UserToken, err error) {
-								if err != nil {
-									a.fail(err)
-								}
-								ap.loadTokens(a)
-							})
-						}
+							}, updated)
+						})
+						ui.EditableText(note).Label("Note of the token").Disabled(!edit)
 						if tok.Token == current {
-							ui.Text(c, "This app").FontSize(11).TextColor(t.Accent)
+							ui.Text("This app").Style(s.FontSize(11), s.TextColor(s.Palette.Accent))
 						}
 						meta := "made " + formatTime(tok.CreationTime) + " · used " + formatTime(tok.LastUsageTime)
 						if tok.ExpirationTime != nil {
 							meta += " · expires " + tok.ExpirationTime.Local().Format("Jan 2, 2006")
 						}
-						ui.Text(c, meta).FontSize(12).TextColor(t.TextMuted).SingleLine()
+						ui.Text(meta).Style(small, muted, oneLine)
 					})
-					on := tok.Enabled
-					edit := me && s.can("user_token_edit_self") || s.can("user_token_edit_any")
-					if ui.Switch(c.Key("on"), &on).Label("Enabled").Disabled(!edit || tok.Token == current).Changed() {
+					on := ui.NewSignal(tok.Enabled)
+					ui.Watch(on.Get, func(v, _ bool) {
+						if v == tok.Enabled {
+							return
+						}
 						name, token, version := u.Name, tok.Token, tok.Version
 						async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.UserToken, error) {
-							return cl.UpdateUserToken(ctx, name, token, oxibooru.TokenFields{Version: version, Enabled: &on})
-						}, func(nt *oxibooru.UserToken, err error) {
-							if err != nil {
-								a.fail(err)
-							}
-							ap.loadTokens(a)
-						})
-					}
-					del := me && s.can("user_token_delete_self") || s.can("user_token_delete_any")
+							return cl.UpdateUserToken(ctx, name, token, oxibooru.TokenFields{Version: version, Enabled: &v})
+						}, updated)
+					})
+					ui.Switch(on, "").Label("Enabled").Disabled(!edit || tok.Token == current)
 					if del && tok.Token == current {
-						if iconButton(c.Key("rm"), iconLogout, "Delete token and sign out").Clicked() {
+						iconButton(iconLogout, "Delete token and sign out").OnClick(func() {
 							a.confirm("Delete this app's token?", "Maibooru signs out.", "Delete and Sign Out", a.signOut)
-						}
+						})
 					} else if del {
-						if iconButton(c.Key("rm"), iconTrash, "Delete token").Tooltip("Delete").Clicked() {
+						iconButton(iconTrash, "Delete token").Tooltip("Delete").OnClick(func() {
 							name, token := u.Name, tok.Token
 							a.confirm("Delete this token?", "Apps signed in with it are signed out.", "Delete", func() {
 								a.do(func(ctx context.Context, cl *oxibooru.Client) error {
 									return cl.DeleteUserToken(ctx, name, token)
 								}, func() { ap.loadTokens(a) })
 							})
-						}
+						})
 					}
 				})
-			}
+			})
 		})
-		if me && s.can("user_token_create_self") || s.can("user_token_create_any") {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.TextInput(c.Key("note"), &ap.tokenNote).Placeholder("What it's for").Label("Note of the new token").Width(220)
-				labels := make([]string, len(tokenLifetimes))
-				for i, l := range tokenLifetimes {
-					labels[i] = l.label
-				}
-				life := labels[ap.tokenExpires]
-				if ui.Select(c.Key("life"), &life, labels).Label("Lifetime").Changed() {
-					ap.tokenExpires = slices.Index(labels, life)
-				}
-				if ui.Button(c, "Make Token").Clicked() {
-					name, note := u.Name, strings.TrimSpace(ap.tokenNote)
+		if me && sess.can("user_token_create_self") || sess.can("user_token_create_any") {
+			labels := make([]string, len(tokenLifetimes))
+			for i, l := range tokenLifetimes {
+				labels[i] = l.label
+			}
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.TextInput(ap.tokenNote).Placeholder("What it's for").Label("Note of the new token").Style(s.Width(220))
+				ui.Select(ap.tokenExpires, labels).Label("Lifetime")
+				ui.Button("Make Token").OnClick(func() {
+					name, note := u.Name, strings.TrimSpace(ap.tokenNote.Peek())
 					f := oxibooru.TokenFields{Enabled: new(true)}
 					if note != "" {
 						f.Note = &note
 					}
-					if d := tokenLifetimes[ap.tokenExpires].d; d > 0 {
-						exp := time.Now().Add(d).UTC()
+					if i := slices.Index(labels, ap.tokenExpires.Peek()); i > 0 {
+						exp := time.Now().Add(tokenLifetimes[i].d).UTC()
 						f.ExpirationTime = &exp
 					}
 					async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.UserToken, error) {
@@ -505,19 +537,18 @@ func (a *App) tokensView(c *ui.Context, u *oxibooru.User) {
 							a.fail(err)
 							return
 						}
-						ap.newToken, ap.tokenNote = tok.Token, ""
+						ap.newToken.Set(tok.Token)
+						ap.tokenNote.Set("")
 						ap.loadTokens(a)
 					})
-				}
-			})
-			if ap.newToken != "" {
-				ui.Row(c).Gap(8).Padding(10, 12).Radius(t.Radius).Background(t.Success.Alpha(0.12)).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, ap.newToken).Selectable().Grow(1).FontFeatures("tnum")
-					if ui.Button(c, "Copy").Clicked() {
-						a.copyText(ap.newToken)
-					}
 				})
-			}
+			})
+			ui.Show(func() bool { return ap.newToken.Get() != "" }, func() {
+				ui.Row().Style(s.Gap(8), s.Padding(10, 12), s.Radius(radius), s.Background(s.Palette.Success.Alpha(0.12)), s.Align(s.Center)).Children(func() {
+					ui.Text(ap.newToken.Get).Selectable().Style(grow, tnum)
+					ui.Button("Copy").OnClick(func() { a.copyText(ap.newToken.Peek()) })
+				})
+			})
 		}
 	})
 }

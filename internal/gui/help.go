@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -46,87 +47,92 @@ var commentFormat = [][2]string{
 }
 
 type helpPage struct {
-	tab    int
-	syntax int
+	tab    *ui.Signal[int]
+	syntax *ui.Signal[int]
 }
 
-func (a *App) helpView(c *ui.Context) {
-	h := &a.help
-	t := c.Theme()
-	s := a.sess
-	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Padding(10, 24, 0).Children(func() {
-			ui.Tabs(c.Key("tabs"), &h.tab, "About", "Search", "Keyboard", "Comments", "Terms").Label("Help")
+func newHelpPage() helpPage {
+	return helpPage{tab: ui.NewSignal(0), syntax: ui.NewSignal(0)}
+}
+
+func (a *App) helpView() {
+	h := a.help
+	sess := a.session()
+	ui.Column().Style(fill).Children(func() {
+		ui.Row().Style(s.Padding(10, 24, 0)).Children(func() {
+			ui.Tabs(h.tab, "About", "Search", "Keyboard", "Comments", "Terms").Label("Help")
 		})
-		ui.Scroll(c.Key("help")).Grow(1).Children(func() {
-			ui.Column(c).Padding(16, 28, 28).Gap(16).MaxWidth(820).Children(func() {
-				switch h.tab {
-				case 0:
-					info := s.info
-					rows := [][2]string{
-						{"Server", cmp.Or(info.Config.Name, "Oxibooru")},
-						{"Address", s.client.SiteURL()},
-						{"Posts", formatCount(info.PostCount)},
-						{"Disk used", formatBytes(info.DiskUsage)},
+		ui.ScrollView().Style(grow).Children(func() {
+			ui.Column().Style(s.Padding(16, 28, 28), s.Gap(16), s.MaxWidth(820)).Children(func() {
+				ui.DynamicOn(h.tab.Get, func(tab int) {
+					switch tab {
+					case 0:
+						a.aboutServer(sess)
+					case 1:
+						ui.Segmented(h.syntax, "Posts", "Tags", "Pools", "Users", "Comments").Label("Search syntax")
+						ui.DynamicOn(h.syntax.Get, func(i int) {
+							examples := [][]syntaxExample{postSyntax, tagSyntax, poolSyntax, userSyntax, commentSyntax}[i]
+							rows := make([][2]string, len(examples))
+							for i, ex := range examples {
+								rows[i] = [2]string{ex.token, ex.about}
+							}
+							table(rows)
+						})
+						ui.Text("Tokens join with spaces, and all must match. A minus before a token excludes it. Values take ranges (1..4, 1.., ..4) and lists (a,b,c); dates take today, yesterday, a year, a month or a day (2024-06-30). A backslash escapes : * , and a leading minus; quotes take spaces.").
+							Style(muted)
+					case 2:
+						table(shortcutRows)
+					case 3:
+						ui.Text("Comments, descriptions and notes are Markdown, with a few tags of the server's:").Style(muted)
+						table(commentFormat)
+					case 4:
+						name := ""
+						if sess.info != nil {
+							name = sess.info.Config.Name
+						}
+						tos := strings.TrimSuffix(sess.client.SiteURL(), "/") + "/help/tos"
+						ui.Text("Using " + cmp.Or(name, "this server") + ", you agree to its terms of service, which its web client shows.")
+						ui.Button("Open the Terms of Service").OnClick(func() { a.openURL(tos) })
 					}
-					if !info.ServerTime.IsZero() {
-						rows = append(rows, [2]string{"Server time", info.ServerTime.Local().Format("Jan 2, 2006 15:04")})
-					}
-					rows = append(rows, [2]string{"Signed in as", cmp.Or(s.profile.User, "Guest") + " · " + string(s.rank())})
-					if r := info.Config.DefaultUserRank; r != "" {
-						rows = append(rows, [2]string{"New accounts are", string(r)})
-					}
-					if info.Config.ContactEmail != "" {
-						rows = append(rows, [2]string{"Contact", info.Config.ContactEmail})
-					}
-					rows = append(rows, [2]string{"Maibooru", cmp.Or(a.opts.Version, "dev")})
-					ui.Text(c, cmp.Or(info.Config.Name, "Oxibooru")).FontSize(22).Bold()
-					ui.Text(c, "An image board run by Oxibooru, a server compatible with Szurubooru. Maibooru is a desktop app for it.").TextColor(t.TextMuted)
-					table(c, rows)
-					section(c, "Accounts", func() {
-						ui.Text(c, "The email of an account is only used for its Gravatar and for resetting its password; only its owner and the staff see it. You can delete your account at any time; the posts you uploaded stay.")
-					})
-				case 1:
-					ui.Segmented(c.Key("syntax"), &h.syntax, "Posts", "Tags", "Pools", "Users", "Comments").Label("Search syntax")
-					examples := [][]syntaxExample{postSyntax, tagSyntax, poolSyntax, userSyntax, commentSyntax}[h.syntax]
-					rows := make([][2]string, len(examples))
-					for i, ex := range examples {
-						rows[i] = [2]string{ex.token, ex.about}
-					}
-					table(c, rows)
-					ui.Text(c, "Tokens join with spaces, and all must match. A minus before a token excludes it. Values take ranges (1..4, 1.., ..4) and lists (a,b,c); dates take today, yesterday, a year, a month or a day (2024-06-30). A backslash escapes : * , and a leading minus; quotes take spaces.").
-						TextColor(t.TextMuted)
-				case 2:
-					table(c, shortcutRows)
-				case 3:
-					ui.Text(c, "Comments, descriptions and notes are Markdown, with a few tags of the server's:").TextColor(t.TextMuted)
-					table(c, commentFormat)
-				case 4:
-					tos := strings.TrimSuffix(s.client.SiteURL(), "/") + "/help/tos"
-					ui.Text(c, "Using "+cmp.Or(info(s), "this server")+", you agree to its terms of service, which its web client shows.")
-					if ui.Button(c, "Open the Terms of Service").Clicked() {
-						a.openURL(tos)
-					}
-				}
+				})
 			})
 		})
 	})
 }
 
-func info(s *session) string {
-	if s.info == nil {
-		return ""
+func (a *App) aboutServer(sess *session) {
+	info := sess.info
+	rows := [][2]string{
+		{"Server", cmp.Or(info.Config.Name, "Oxibooru")},
+		{"Address", sess.client.SiteURL()},
+		{"Posts", formatCount(info.PostCount)},
+		{"Disk used", formatBytes(info.DiskUsage)},
 	}
-	return s.info.Config.Name
+	if !info.ServerTime.IsZero() {
+		rows = append(rows, [2]string{"Server time", info.ServerTime.Local().Format("Jan 2, 2006 15:04")})
+	}
+	rows = append(rows, [2]string{"Signed in as", cmp.Or(sess.profile.User, "Guest") + " · " + string(sess.rank())})
+	if r := info.Config.DefaultUserRank; r != "" {
+		rows = append(rows, [2]string{"New accounts are", string(r)})
+	}
+	if info.Config.ContactEmail != "" {
+		rows = append(rows, [2]string{"Contact", info.Config.ContactEmail})
+	}
+	rows = append(rows, [2]string{"Maibooru", cmp.Or(a.opts.Version, "dev")})
+	ui.Text(cmp.Or(info.Config.Name, "Oxibooru")).Style(s.FontSize(22), bold)
+	ui.Text("An image board run by Oxibooru, a server compatible with Szurubooru. Maibooru is a desktop app for it.").Style(muted)
+	table(rows)
+	section("Accounts", func() {
+		ui.Text("The email of an account is only used for its Gravatar and for resetting its password; only its owner and the staff see it. You can delete your account at any time; the posts you uploaded stay.")
+	})
 }
 
 // table shows rows of a key and what it means.
-func table(c *ui.Context, rows [][2]string) {
-	t := c.Theme()
-	ui.Grid(c).ColumnTracks(ui.FitContent(), ui.Fr(1)).GapX(20).GapY(8).Children(func() {
+func table(rows [][2]string) {
+	grid2(20, 8).Children(func() {
 		for _, r := range rows {
-			ui.Text(c, r[0]).FontFeatures("tnum").Selectable().MaxWidth(320)
-			ui.Text(c, r[1]).TextColor(t.TextMuted)
+			ui.Text(r[0]).Selectable().Style(tnum, s.MaxWidth(320))
+			ui.Text(r[1]).Style(muted)
 		}
 	})
 }

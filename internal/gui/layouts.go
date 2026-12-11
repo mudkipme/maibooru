@@ -5,9 +5,11 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
+	"github.com/mudkipme/maibooru/internal/settings"
 )
 
 // The ways the library lays its posts out (Settings.Layout).
@@ -28,68 +30,24 @@ var layouts = []struct {
 	{layoutList, "List", iconList},
 }
 
-// flowState is where the posts of a justified or masonry layout are, and
-// how far they are scrolled.
-type flowState struct {
-	scroll ui.ScrollState
-	view   ui.Handle
-	rects  []ui.Rect
-	// reveal is the post to scroll into view once laid out, -1 for none.
-	reveal int
-}
-
 // layoutMenu chooses how the library lays its posts out.
-func (a *App) layoutMenu(c *ui.Context) {
-	cur := layouts[0]
-	for _, l := range layouts {
-		if l.id == a.s.Layout {
-			cur = l
-		}
-	}
-	menuButton(c.Key("layout"), cur.icon, "", "Layout", func(m *ui.Menu) {
+func (a *App) layoutMenu() {
+	icon := func() *ui.SVG {
 		for _, l := range layouts {
-			if m.Item(l.label).Radio(l.id == a.s.Layout).Chosen() {
-				a.s.Layout = l.id
-				a.save()
+			if l.id == a.conf().Layout {
+				return l.icon
 			}
 		}
+		return layouts[0].icon
+	}
+	menuButton(icon, func() string { return "" }, "Layout", func(m *ui.Menu) {
+		cur := a.cfg.Peek().Layout
+		for _, l := range layouts {
+			m.Item(l.label).Radio(l.id == cur).OnClick(func() {
+				a.setting(func(st *settings.Settings) { st.Layout = l.id })
+			})
+		}
 	})
-}
-
-// focus gives the posts' view the keyboard focus.
-func (f *feed) focus() {
-	switch f.layout {
-	case layoutList:
-		f.list.Handle.Focus()
-	case layoutJustified, layoutMasonry:
-		f.flow.view.Focus()
-	default:
-		f.grid.Focus()
-	}
-}
-
-// scrollIntoView scrolls the posts' view as little as shows post i.
-func (f *feed) scrollIntoView(i int) {
-	switch f.layout {
-	case layoutList:
-		f.list.ScrollIntoView(i)
-	case layoutJustified, layoutMasonry:
-		f.flow.reveal = i
-	default:
-		f.grid.ScrollIntoView(i)
-	}
-}
-
-// scrollToStart scrolls the posts' view to its first post.
-func (f *feed) scrollToStart() {
-	switch f.layout {
-	case layoutList:
-		f.list.ScrollTo(0, ui.Start)
-	case layoutJustified, layoutMasonry:
-		f.flow.scroll.Y = 0
-	default:
-		f.grid.ScrollTo(0, ui.Start)
-	}
 }
 
 // aspect is a post's width over its height, 1 when unknown.
@@ -158,116 +116,6 @@ func masonry(aspects []float32, width, colWidth, gap float32) ([]ui.Rect, float3
 		bottom = max(bottom, h-gap)
 	}
 	return rects, bottom
-}
-
-// flowView shows the feed's posts laid out as layout says, justified or
-// masonry, building only those near the view. It reports Enter or a double
-// click on the cursor's post.
-func (a *App) flowView(c *ui.Context, f *feed, n int, layout string) (ui.Element, bool) {
-	t := c.Theme()
-	fs := &f.flow
-	size := float32(a.s.ThumbnailSize)
-	gap, pad := t.Space(2), t.Space(1)
-	sc := ui.Scroll(c.Key("flow:" + layout + ":" + f.query)).TrackScroll(&fs.scroll).Grow(1).Focusable().Label("Posts")
-	sc.Bind(&fs.view)
-	box := sc.LayoutBounds()
-	width := box.W - 2*pad
-	if width <= 0 {
-		w, _ := c.Size()
-		width = w / 2
-		c.Invalidate()
-	}
-	aspects := make([]float32, n)
-	for i := range aspects {
-		aspects[i] = 1
-		if i < len(f.posts) {
-			aspects[i] = aspect(&f.posts[i])
-		}
-	}
-	var height float32
-	if layout == layoutMasonry {
-		fs.rects, height = masonry(aspects, width, size, gap)
-	} else {
-		fs.rects, height = justify(aspects, width, size, gap)
-	}
-
-	submitted := a.flowKeys(c, sc, f)
-	if i := fs.reveal; i >= 0 && i < len(fs.rects) && box.H > 0 {
-		r := fs.rects[i]
-		if r.Y < fs.scroll.Y {
-			fs.scroll.Y = r.Y
-		} else if bottom := r.Y + r.H + 2*pad; bottom > fs.scroll.Y+box.H {
-			fs.scroll.Y = bottom - box.H
-		}
-		fs.reveal = -1
-	}
-
-	viewH := box.H
-	if viewH <= 0 {
-		_, viewH = c.Size()
-	}
-	top, bottom := fs.scroll.Y-size, fs.scroll.Y+viewH+size
-	sc.Children(func() {
-		ui.Box(c).Height(height + 2*pad).Shrink(0).Children(func() {
-			for i, r := range fs.rects {
-				if r.Y+r.H < top || r.Y > bottom {
-					continue
-				}
-				if i >= len(f.posts)-24 {
-					f.loadMore(a)
-				}
-				cell := ui.Column(c.Key(f.grid.Key(i))).Absolute().Top(r.Y+pad).Left(r.X+pad).Size(r.W, r.H).AlignItems(ui.Stretch)
-				cell.Children(func() {
-					if i >= len(f.posts) {
-						ui.Box(c).Grow(1).Radius(t.Radius).Background(t.Surface)
-						return
-					}
-					// Sizes in steps, so that reflowing rows keep the pictures
-					// loaded.
-					a.thumbnail(c, f, i, float32(math.Ceil(float64(max(r.W, r.H))/64)*64))
-				})
-			}
-		})
-	})
-	return sc, submitted
-}
-
-// flowKeys moves the cursor of a justified or masonry layout with the
-// arrows, Home and End, Shift choosing the posts from the anchor, and
-// reports Enter.
-func (a *App) flowKeys(c *ui.Context, sc ui.Element, f *feed) bool {
-	n := len(f.posts)
-	if n == 0 {
-		return false
-	}
-	if sc.Shortcut(ui.Cmd, ui.KeyA) {
-		for _, p := range f.posts {
-			f.chosen.Add(p.ID)
-		}
-	}
-	for _, k := range []ui.Key{ui.KeyLeft, ui.KeyRight, ui.KeyUp, ui.KeyDown, ui.KeyHome, ui.KeyEnd} {
-		extend := sc.Shortcut(ui.Shift, k)
-		if !extend && !sc.Shortcut(0, k) {
-			continue
-		}
-		to := neighbor(f.flow.rects[:n], f.cursor, k)
-		if to < 0 {
-			continue
-		}
-		if extend && f.anchor >= 0 && f.anchor < n {
-			f.chosen.Clear()
-			for j := min(f.anchor, to); j <= max(f.anchor, to); j++ {
-				f.chosen.Add(f.posts[j].ID)
-			}
-		} else {
-			f.chosen.Clear()
-			f.chosen.Add(f.posts[to].ID)
-			f.anchor = to
-		}
-		f.cursor = to
-		f.flow.reveal = to
-	}
-	return f.cursor >= 0 && f.cursor < n && sc.Shortcut(0, ui.KeyEnter)
 }
 
 // neighbor returns the item key moves to from item at among rects: the
@@ -340,92 +188,275 @@ func sortOrderOf(q string) ui.SortOrder {
 	return ui.SortOrder{}
 }
 
-// tableView shows the feed's posts in a table of their details. It reports
-// a new choice, and Enter or a double click on a post.
-func (a *App) tableView(c *ui.Context, f *feed) (ui.Element, bool, bool) {
-	t := c.Theme()
+// flowLayout is where a justified or masonry layout puts the posts.
+type flowLayout struct {
+	rects  []ui.Rect
+	at     map[int64]int
+	height float32
+}
+
+// flowView shows the feed's posts laid out as layout says, justified or
+// masonry, making only those near the view.
+func (a *App) flowView(f *feed, layout string) {
+	gap, pad := float32(8), float32(4)
+	items := ui.NewMemoFunc(f.withPlaceholders, nil)
+	sc := ui.ScrollView().Focusable().Label("Posts").Style(fill)
+	size := sc.Size()
+	f.flow = ui.NewMemoFunc(func() flowLayout {
+		posts := items.Get()
+		width := size.Get().Width - 2*pad
+		thumb := float32(a.conf().ThumbnailSize)
+		if width <= 0 {
+			return flowLayout{}
+		}
+		aspects := make([]float32, len(posts))
+		at := make(map[int64]int, len(posts))
+		for i := range posts {
+			aspects[i] = 1
+			if posts[i].ID > 0 {
+				aspects[i] = aspect(&posts[i])
+			}
+			at[posts[i].ID] = i
+		}
+		var l flowLayout
+		if layout == layoutMasonry {
+			l.rects, l.height = masonry(aspects, width, thumb, gap)
+		} else {
+			l.rects, l.height = justify(aspects, width, thumb, gap)
+		}
+		l.at = at
+		return l
+	}, nil)
+	shown := ui.NewMemoFunc(func() []oxibooru.Post {
+		l, posts := f.flow.Get(), items.Get()
+		margin := float32(a.conf().ThumbnailSize)
+		top, bottom := f.scroll.Y()-margin, f.scroll.Y()+size.Get().Height+margin
+		var out []oxibooru.Post
+		for i, r := range l.rects {
+			if i < len(posts) && r.Y+r.H >= top && r.Y <= bottom {
+				out = append(out, posts[i])
+			}
+		}
+		return out
+	}, nil)
+	rect := func(id int64) ui.Rect {
+		l := f.flow.Get()
+		if i, ok := l.at[id]; ok && i < len(l.rects) {
+			return l.rects[i]
+		}
+		return ui.Rect{}
+	}
+	f.reveal = func(i int) {
+		rects := f.flow.Peek().rects
+		if i < 0 || i >= len(rects) {
+			return
+		}
+		r, view := rects[i], size.Peek().Height
+		if y := f.scroll.Y(); r.Y < y {
+			f.scroll.ScrollTo(0, r.Y)
+		} else if bottom := r.Y + r.H + 2*pad; bottom > y+view {
+			f.scroll.ScrollTo(0, bottom-view)
+		}
+	}
+	sc.TrackScroll(f.scroll).OnKey(func(ev ui.KeyEvent) bool { return a.flowKey(f, ev) }).Children(func() {
+		ui.Box().Style(noShrink, s.Width(s.Fill), s.Height(func() float32 { return f.flow.Get().height + 2*pad })).Children(func() {
+			ui.For(shown, postKey, func(p oxibooru.Post) {
+				cell := ui.Column().Style(
+					s.Position(s.Absolute), s.Align(s.Stretch),
+					s.Top(func() float32 { return rect(p.ID).Y + pad }),
+					s.Left(func() float32 { return rect(p.ID).X + pad }),
+					s.Width(func() float32 { return rect(p.ID).W }),
+					s.Height(func() float32 { return rect(p.ID).H }),
+				)
+				if p.ID > 0 {
+					cell.OnPointer(func(ev ui.PointerEvent) {
+						if ev.Kind != ui.PointerPress || ev.Button != 0 {
+							return
+						}
+						f.click(p.ID, ev.Mods)
+						if ev.Clicks == 2 {
+							a.openPost(f, p.ID)
+						}
+					})
+				}
+				cell.Children(func() {
+					// Sizes in steps, so that reflowing rows keep the pictures
+					// loaded.
+					r := ui.Untrack(func() ui.Rect { return rect(p.ID) })
+					a.thumbnail(f, p, float32(math.Ceil(float64(max(r.W, r.H, 64))/64)*64))
+				})
+			})
+		})
+	})
+	a.postKeys(f, sc)
+}
+
+// click chooses post id as a click does in a grid: Cmd adds it or takes it
+// out, Shift chooses the posts from the one clicked before.
+func (f *feed) click(id int64, mods ui.Modifiers) {
+	switch {
+	case mods&ui.Shift != 0 && f.index(f.anchor) >= 0:
+		f.chooseRange(f.index(id))
+	case mods&ui.Cmd != 0:
+		f.chosen.Toggle(id)
+		f.anchor = id
+	default:
+		f.chosen.Replace(id)
+		f.anchor = id
+	}
+	f.cursor.Set(id)
+	if f.view.Valid() {
+		f.view.Focus()
+	}
+}
+
+// chooseRange chooses the posts from the anchor to post i.
+func (f *feed) chooseRange(i int) {
+	posts := f.posts.Peek()
+	from := f.index(f.anchor)
+	var ids []int64
+	for j := min(from, i); j <= max(from, i); j++ {
+		ids = append(ids, posts[j].ID)
+	}
+	f.chosen.Replace(ids...)
+}
+
+// flowKey moves the cursor of a justified or masonry layout with the
+// arrows, Home and End, Shift choosing the posts from the anchor, and opens
+// the post with Enter.
+func (a *App) flowKey(f *feed, ev ui.KeyEvent) bool {
+	posts := f.posts.Peek()
+	n := len(posts)
+	if n == 0 {
+		return false
+	}
+	at := f.index(f.cursor.Peek())
+	switch {
+	case ev.Key == ui.KeyA && ev.Mods == ui.Cmd:
+		ids := make([]int64, n)
+		for i, p := range posts {
+			ids[i] = p.ID
+		}
+		f.chosen.Replace(ids...)
+		return true
+	case ev.Key == ui.KeyEnter && ev.Mods == 0:
+		if at >= 0 {
+			a.openPost(f, posts[at].ID)
+			return true
+		}
+		return false
+	case ev.Mods&^ui.Shift != 0:
+		return false
+	}
+	switch ev.Key {
+	case ui.KeyLeft, ui.KeyRight, ui.KeyUp, ui.KeyDown, ui.KeyHome, ui.KeyEnd:
+	default:
+		return false
+	}
+	rects := f.flow.Peek().rects
+	if len(rects) < n {
+		return false
+	}
+	to := neighbor(rects[:n], at, ev.Key)
+	if to < 0 {
+		return true
+	}
+	if ev.Mods == ui.Shift && f.index(f.anchor) >= 0 {
+		f.chooseRange(to)
+	} else {
+		f.chosen.Replace(posts[to].ID)
+		f.anchor = posts[to].ID
+	}
+	f.cursor.Set(posts[to].ID)
+	f.reveal(to)
+	return true
+}
+
+// tableView shows the feed's posts in a table of their details.
+func (a *App) tableView(f *feed) {
+	sess := a.session()
 	cols := []ui.TableColumn{
 		{ID: "thumb", Width: 52, Fixed: true},
 		{Title: "Post", ID: "post", Width: 72, Sortable: true},
 		{Title: "Tags", ID: "tags", MinWidth: 120, Sortable: true},
 		{Title: "Type", ID: "type", Width: 60, Sortable: true},
 		{Title: "Dimensions", ID: "dimensions", Width: 96, Sortable: true},
-		{Title: "Size", ID: "size", Width: 80, Align: ui.End, Sortable: true},
+		{Title: "Size", ID: "size", Width: 80, Align: s.End, Sortable: true},
 	}
-	if a.sess.safetyEnabled() {
+	if sess.safetyEnabled() {
 		cols = append(cols, ui.TableColumn{Title: "Safety", ID: "safety", Width: 72, Sortable: true})
 	}
 	cols = append(cols,
-		ui.TableColumn{Title: "Favorites", ID: "favorites", Width: 80, Align: ui.End, Sortable: true},
+		ui.TableColumn{Title: "Favorites", ID: "favorites", Width: 80, Align: s.End, Sortable: true},
 		ui.TableColumn{Title: "Posted", ID: "posted", Width: 100, Sortable: true},
 	)
-	sort := sortOrderOf(f.query)
-	l := &f.list
-	l.Key, l.Label = f.grid.Key, f.grid.Label
-	l.Selected, l.Selection = &f.cursor, &f.chosen
-	l.Sort, l.RowHeight = &sort, 44
-	l.CellMenu = func(m *ui.Menu, row, _ int) {
-		if row < len(f.posts) {
-			a.postsMenu(m, f, a.actionPosts(f, &f.posts[row]))
+	sort := ui.NewSignal(sortOrderOf(f.query))
+	ui.Watch(sort.Get, func(order, _ ui.SortOrder) {
+		if order == sortOrderOf(f.query) || order.Column == "" {
+			return
 		}
-	}
-	tbl := ui.Table(c.Key("table:"+f.query), l, cols, len(f.posts), func(row, col int) {
-		if row >= len(f.posts)-24 {
-			f.loadMore(a)
-		}
-		p := &f.posts[row]
-		// Chosen rows show in the accent color, which the muted text
-		// would be lost on.
-		muted := func(e ui.Element, color ui.Color) {
-			if !f.chosen.Has(p.ID) {
-				e.TextColor(color)
-			}
-		}
-		switch cols[col].ID {
-		case "thumb":
-			cell := ui.Box(c).Size(36, 36).Radius(4).Clip()
-			a.dragOut(cell, func() []*oxibooru.Post { return a.actionPosts(f, p) })
-			cell.Children(func() {
-				img := netimage.Image(c, a.sess.client.DataURL(p.ThumbnailURL), netimage.Options{MaxSide: 96, Fit: ui.Cover}).Fill()
-				if a.s.BlurUnsafe && p.Safety == oxibooru.Unsafe {
-					img.Blur(6)
-				}
-			})
-		case "post":
-			ui.Text(c, "#"+strconv.FormatInt(p.ID, 10)).FontFeatures("tnum")
-		case "tags":
-			ui.Row(c).Gap(6).Clip().Children(func() {
-				for _, tag := range p.Tags {
-					muted(ui.Text(c, a.tagLabel(tag.Name())).SingleLine().Shrink(0), a.sess.tagColor(tag.Category, t))
-				}
-			})
-		case "type":
-			muted(ui.Text(c, strings.ToUpper(strings.TrimPrefix(extOf(p), "."))), t.TextMuted)
-		case "dimensions":
-			if p.CanvasWidth > 0 {
-				muted(ui.Text(c, strconv.Itoa(p.CanvasWidth)+" × "+strconv.Itoa(p.CanvasHeight)).FontFeatures("tnum"), t.TextMuted)
-			}
-		case "size":
-			if p.FileSize > 0 {
-				muted(ui.Text(c, formatBytes(p.FileSize)).SingleLine().FontFeatures("tnum"), t.TextMuted)
-			}
-		case "safety":
-			muted(ui.Text(c, safetyLabel(p.Safety)), safetyColor(p.Safety, t))
-		case "favorites":
-			ui.Text(c, formatCount(p.FavoriteCount)).FontFeatures("tnum")
-		case "posted":
-			muted(ui.Text(c, formatTime(p.CreationTime)).SingleLine(), t.TextMuted)
-		}
-	}).Grow(1).Label("Posts")
-	if now := sortOrderOf(f.query); sort != now && sort.Column != "" {
-		token := tableSorts[sort.Column]
-		if !sort.Descending {
+		token := tableSorts[order.Column]
+		if !order.Descending {
 			token += ",asc"
 		}
 		if token == "id" {
 			token = ""
 		}
 		a.router.Replace(postsURL(oxibooru.SetToken(f.query, "sort", token)))
+	})
+	posts := func() []oxibooru.Post { return f.posts.Get() }
+	tbl := ui.Table(posts, postKey, cols, func(p oxibooru.Post, col int) {
+		// Chosen rows show in the accent color, which the muted text
+		// would be lost on.
+		tint := func(e ui.Element, color s.Color) {
+			e.Style(s.When(func() bool { return !f.chosen.Has(p.ID) }, s.TextColor(color)))
+		}
+		switch cols[col].ID {
+		case "thumb":
+			cell := ui.Box().Style(s.Size(36), s.Radius(4), s.Overflow(s.Clip))
+			a.dragOut(cell, func() []*oxibooru.Post { return a.actionPosts(f, &p) })
+			cell.Children(func() {
+				img := netimage.Image(sess.client.DataURL(p.ThumbnailURL), netimage.Options{MaxSide: 96, Fit: ui.Cover}).Style(fill)
+				if p.Safety == oxibooru.Unsafe {
+					img.Style(s.When(func() bool { return a.conf().BlurUnsafe }, s.Blur(6)))
+				}
+			})
+		case "post":
+			ui.Text("#" + strconv.FormatInt(p.ID, 10)).Style(tnum)
+		case "tags":
+			ui.Row().Style(s.Gap(6), s.Overflow(s.Clip)).Children(func() {
+				for _, tag := range p.Tags {
+					tint(ui.Text(a.tagLabel(tag.Name())).Style(oneLine, noShrink), sess.tagColor(tag.Category))
+				}
+			})
+		case "type":
+			tint(ui.Text(strings.ToUpper(strings.TrimPrefix(extOf(&p), "."))), s.Palette.TextMuted)
+		case "dimensions":
+			if p.CanvasWidth > 0 {
+				tint(ui.Text(strconv.Itoa(p.CanvasWidth)+" × "+strconv.Itoa(p.CanvasHeight)).Style(tnum), s.Palette.TextMuted)
+			}
+		case "size":
+			if p.FileSize > 0 {
+				tint(ui.Text(formatBytes(p.FileSize)).Style(oneLine, tnum), s.Palette.TextMuted)
+			}
+		case "safety":
+			tint(ui.Text(safetyLabel(p.Safety)), safetyColor(p.Safety))
+		case "favorites":
+			ui.Text(formatCount(p.FavoriteCount)).Style(tnum)
+		case "posted":
+			tint(ui.Text(formatTime(p.CreationTime)).Style(oneLine), s.Palette.TextMuted)
+		}
+	}).Sort(sort).Select(f.cursor).SelectMany(f.chosen).RowHeight(44).RowLabel(postLabel).
+		OnActivate(func(p oxibooru.Post) { a.openPost(f, p.ID) }).
+		CellMenu(func(m *ui.Menu, p oxibooru.Post, _ int) { a.postsMenu(m, f, a.actionPosts(f, &p)) }).
+		Label("Posts").Style(fill)
+	f.reveal = func(i int) {
+		y, view := float32(i)*44, tbl.Size().Peek().Height-44
+		if y < f.scroll.Y() {
+			f.scroll.ScrollTo(0, y)
+		} else if y+44 > f.scroll.Y()+view {
+			f.scroll.ScrollTo(0, y+44-view)
+		}
 	}
-	return tbl, tbl.Changed(), tbl.Submitted()
+	a.postKeys(f, tbl.TrackScroll(f.scroll))
 }

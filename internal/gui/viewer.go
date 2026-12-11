@@ -4,56 +4,80 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/egoist/mygo/ui/video"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
+	"github.com/mudkipme/maibooru/internal/settings"
 )
 
 // viewer shows a post at its size, with its details and comments beside
 // it.
 type viewer struct {
-	id    int64
+	id    *ui.Signal[int64]
 	query string
-	ed    inspector
+	ed    *inspector
 
-	media     *media
-	zoom      float32 // 0 fits the window
-	fit       int
-	scroll    ui.ScrollState
-	stageW    float32
-	stageH    float32
-	panelTab  int
-	showPanel bool
-	around    *oxibooru.Around
+	media     *ui.Signal[*media]
+	zoom      *ui.Signal[float32] // 0 fits the window
+	fit       *ui.Signal[int]
+	scroll    *ui.ScrollState
+	stage     ui.Element
+	panelTab  *ui.Signal[int]
+	showPanel *ui.Signal[bool]
+	around    *ui.Signal[*oxibooru.Around]
 	aroundOf  int64
 
-	notes       noteEditor
-	commentTab  int
-	editTab     int
-	comment     string
-	editing     int64
-	editText    string
-	commentBusy bool
+	notes       *noteEditor
+	commentTab  *ui.Signal[int]
+	editTab     *ui.Signal[int]
+	comment     *ui.Signal[string]
+	editing     *ui.Signal[int64]
+	editText    *ui.Signal[string]
+	commentBusy *ui.Signal[bool]
+}
+
+func newViewer() *viewer {
+	return &viewer{
+		id:          ui.NewSignal[int64](0),
+		ed:          newInspector(),
+		media:       ui.NewSignalFunc[*media](nil, nil),
+		zoom:        ui.NewSignal[float32](0),
+		fit:         ui.NewSignal(fitNone),
+		scroll:      ui.NewScrollState(),
+		panelTab:    ui.NewSignal(0),
+		showPanel:   ui.NewSignal(false),
+		around:      ui.NewSignal[*oxibooru.Around](nil),
+		notes:       newNoteEditor(),
+		commentTab:  ui.NewSignal(0),
+		editTab:     ui.NewSignal(0),
+		comment:     ui.NewSignal(""),
+		editing:     ui.NewSignal[int64](0),
+		editText:    ui.NewSignal(""),
+		commentBusy: ui.NewSignal(false),
+	}
 }
 
 // media is a post's content, loaded to show.
 type media struct {
-	postID   int64
+	postID int64
+	// state is what shows: "" while it loads, "image", "player", "web",
+	// or "thumb" for content no decoder here reads, which its thumbnail
+	// stands for.
+	state    *ui.Signal[string]
 	image    ui.ImageSource
 	player   *ui.VideoPlayer
-	progress float64
+	progress *ui.Signal[float64]
 	err      error
-	// thumbOnly is set for content no decoder here reads: the thumbnail
-	// shows in its place.
-	thumbOnly bool
-	closed    bool
+	closed   bool
 	// web is the page showing what native UI can't; blank empties it.
 	web       MediaPage
 	blank     func()
@@ -76,7 +100,7 @@ func (m *media) close() {
 // suspend pauses the video and empties the media page while the app is
 // locked.
 func (v *viewer) suspend() {
-	m := v.media
+	m := v.media.Peek()
 	if m == nil || m.closed {
 		return
 	}
@@ -91,12 +115,12 @@ func (v *viewer) suspend() {
 
 // resume loads the media page again once the app is unlocked.
 func (v *viewer) resume(a *App) {
-	m := v.media
+	m := v.media.Peek()
 	if m == nil || m.closed || !m.suspended {
 		return
 	}
 	m.suspended = false
-	if p := v.post(); p != nil && a.sess != nil {
+	if p := v.post(); p != nil && a.session() != nil {
 		a.webMedia(m, p)
 	}
 }
@@ -106,76 +130,111 @@ func (v *viewer) changed(p *oxibooru.Post) { v.ed.changed(p) }
 func (v *viewer) reload(a *App) { v.ed.reload(a) }
 
 // post returns the post shown.
-func (v *viewer) post() *oxibooru.Post { return v.ed.post }
+func (v *viewer) post() *oxibooru.Post { return v.ed.post.Peek() }
+
+// notesSaved takes the notes of a post saved.
+func (v *viewer) notesSaved(np *oxibooru.Post) {
+	if cur := v.post(); cur != nil && cur.ID == np.ID {
+		p := *cur
+		p.Notes, p.NoteCount, p.Version = np.Notes, np.NoteCount, np.Version
+		v.ed.post.Set(&p)
+	}
+}
+
+// reloadMedia loads the post shown, and its content, again.
+func (v *viewer) reloadMedia(a *App) {
+	id := v.id.Peek()
+	v.id.Set(0)
+	v.show(a, id, v.query)
+}
 
 // show goes to a post, loading it and its content.
 func (v *viewer) show(a *App, id int64, q string) {
-	if v.id == id && v.query == q {
+	if v.id.Peek() == id && v.query == q {
 		return
 	}
-	v.ed.leave(a)
-	v.media.close()
-	v.id, v.query, v.media, v.zoom = id, q, nil, 0
-	v.ed = inspector{id: id}
-	v.comment, v.editing = "", 0
-	v.notes = noteEditor{}
-	v.ed.gen++
-	v.ed.loading = true
-	gen := v.ed.gen
+	v.leave(a)
+	v.id.Set(id)
+	v.query = q
+	v.zoom.Set(0)
+	v.fit.Set(fitNone)
+	v.comment.Set("")
+	v.editing.Set(0)
+	v.notes.open.Set(false)
+	ed := v.ed
+	ed.id.Set(id)
+	ed.post.Set(nil)
+	ed.err.Set(nil)
+	ed.suggested.Set(nil)
+	ed.gen++
+	ed.loading.Set(true)
+	gen := ed.gen
 	async(a, func(ctx context.Context, c *oxibooru.Client) (*oxibooru.Post, error) {
 		return c.Post(ctx, id)
 	}, func(p *oxibooru.Post, err error) {
-		if gen != v.ed.gen || v.id != id {
+		if gen != ed.gen || v.id.Peek() != id {
 			return
 		}
-		v.ed.loading = false
+		ed.loading.Set(false)
 		if err != nil {
-			v.ed.err = err
+			ed.err.Set(err)
 			return
 		}
-		v.ed.post, v.ed.draft = p, draftOf(p)
+		ed.shown(p)
 		v.load(a, p)
 	})
 	// Keep the library on the post, for going back to it.
 	if f := a.feedOf(q); f != nil {
 		if i := f.index(id); i >= 0 {
-			f.cursor, f.anchor = i, i
-			f.chosen.Clear()
-			f.chosen.Add(id)
-			f.scrollIntoView(i)
+			f.choose(id)
+			if f.reveal != nil {
+				f.reveal(i)
+			}
 		}
 	}
 }
 
+// leave saves the post shown, if changed, and stops its content.
+func (v *viewer) leave(a *App) {
+	v.ed.leave(a)
+	v.media.Peek().close()
+	v.media.Set(nil)
+}
+
 // load loads a post's content to show.
 func (v *viewer) load(a *App, p *oxibooru.Post) {
-	m := &media{postID: p.ID}
-	v.media = m
-	s := a.sess
+	m := &media{postID: p.ID, state: ui.NewSignal(""), progress: ui.NewSignal(0.0)}
+	v.media.Set(m)
+	sess := a.session()
 	post := *p
+	cfg := a.cfg.Peek()
 	switch {
 	case p.Type == oxibooru.TypeVideo:
-		player, err := video.OpenURL(s.client.DataURL(p.ContentURL))
+		player, err := video.OpenURL(sess.client.DataURL(p.ContentURL))
 		if err != nil {
-			m.err, m.thumbOnly = err, true
+			m.err = err
+			m.state.Set("thumb")
 			return
 		}
-		player.SetLoop(p.HasFlag(oxibooru.FlagLoop) || !p.HasFlag(oxibooru.FlagSound)).SetMuted(a.s.MuteVideos)
-		if !a.s.AutoplayVideos {
+		player.SetLoop(p.HasFlag(oxibooru.FlagLoop) || !p.HasFlag(oxibooru.FlagSound)).SetMuted(cfg.MuteVideos)
+		if !cfg.AutoplayVideos {
 			player.Pause()
 		}
 		m.player = player
+		m.state.Set("player")
 		return
 	case p.Type == oxibooru.TypeFlash || p.Type == oxibooru.TypeDocument,
 		p.MimeType == "image/avif" || p.MimeType == "image/jxl":
-		if !a.webMedia(m, p) {
-			m.thumbOnly = true
+		if a.webMedia(m, p) {
+			m.state.Set("web")
+		} else {
+			m.state.Set("thumb")
 		}
 		return
 	}
 	go func() {
-		path, err := a.opts.Cache.Fetch(s.ctx, s.client, &post, func(f float64) {
-			a.post(func() { m.progress = f })
+		path, err := a.opts.Cache.Fetch(sess.ctx, sess.client, &post, func(f float64) {
+			a.post(func() { m.progress.Set(f) })
 		})
 		var data []byte
 		if err == nil {
@@ -193,15 +252,19 @@ func (v *viewer) load(a *App, p *oxibooru.Post) {
 				}
 				return
 			}
-			if err != nil {
-				if !a.webMedia(m, &post) {
-					m.err, m.thumbOnly = err, true
-				}
-				return
-			}
-			m.image, m.player = img, player
-			if player != nil {
+			switch {
+			case err != nil && a.webMedia(m, &post):
+				m.state.Set("web")
+			case err != nil:
+				m.err = err
+				m.state.Set("thumb")
+			case player != nil:
+				m.player = player
 				player.SetLoop(true).SetMuted(true)
+				m.state.Set("player")
+			default:
+				m.image = img
+				m.state.Set("image")
 			}
 		})
 	}()
@@ -238,41 +301,56 @@ func decodeContent(p *oxibooru.Post, data []byte) (*ui.VideoPlayer, ui.ImageSour
 }
 
 // neighbors returns the posts before and after the one shown, in the
-// order of the query it was opened from.
+// order of the query it was opened from, following them in a binding.
 func (v *viewer) neighbors(a *App) (prev, next int64) {
+	id := v.id.Get()
 	if f := a.feedOf(v.query); f != nil {
-		if i := f.index(v.id); i >= 0 {
+		posts := f.posts.Get()
+		if i := slices.IndexFunc(posts, func(p oxibooru.Post) bool { return p.ID == id }); i >= 0 {
 			if i > 0 {
-				prev = f.posts[i-1].ID
+				prev = posts[i-1].ID
 			}
-			if i+1 < len(f.posts) {
-				next = f.posts[i+1].ID
-			} else if !f.done {
-				f.loadMore(a)
+			if i+1 < len(posts) {
+				next = posts[i+1].ID
 			}
 			return prev, next
 		}
 	}
-	if v.aroundOf != v.id {
-		v.aroundOf = v.id
-		id, q := v.id, v.query
-		async(a, func(ctx context.Context, c *oxibooru.Client) (*oxibooru.Around, error) {
-			return c.PostAround(ctx, id, q, "id")
-		}, func(r *oxibooru.Around, err error) {
-			if err == nil && v.id == id {
-				v.around = r
-			}
-		})
-	}
-	if v.around != nil {
-		if v.around.Prev != nil {
-			prev = v.around.Prev.ID
+	if r := v.around.Get(); r != nil {
+		if r.Prev != nil {
+			prev = r.Prev.ID
 		}
-		if v.around.Next != nil {
-			next = v.around.Next.ID
+		if r.Next != nil {
+			next = r.Next.ID
 		}
 	}
 	return prev, next
+}
+
+// findNeighbors loads what neighbors needs: the next page of the feed at
+// its end, or the posts around the one shown, opened from no feed.
+func (v *viewer) findNeighbors(a *App, id int64) {
+	if f := a.feedOf(v.query); f != nil {
+		if i := f.index(id); i >= 0 {
+			if i+1 >= len(f.posts.Peek()) {
+				f.loadMore(a)
+			}
+			return
+		}
+	}
+	if v.aroundOf == id {
+		return
+	}
+	v.aroundOf = id
+	v.around.Set(nil)
+	q := v.query
+	async(a, func(ctx context.Context, c *oxibooru.Client) (*oxibooru.Around, error) {
+		return c.PostAround(ctx, id, q, "id")
+	}, func(r *oxibooru.Around, err error) {
+		if err == nil && v.id.Peek() == id {
+			v.around.Set(r)
+		}
+	})
 }
 
 func (a *App) goPost(id int64, q string) {
@@ -291,88 +369,143 @@ func (a *App) leaveViewer() {
 	}
 }
 
-func (a *App) viewerView(c *ui.Context, id int64, q string) {
-	v := &a.viewer
-	v.show(a, id, q)
-	t := c.Theme()
-	prev, next := v.neighbors(a)
-	if a.keys(c) {
-		switch {
-		case (c.Shortcut(0, ui.KeyLeft) || c.Shortcut(0, ui.KeyA)) && prev != 0:
-			a.goPost(prev, q)
-		case (c.Shortcut(0, ui.KeyRight) || c.Shortcut(0, ui.KeyD)) && next != 0:
-			a.goPost(next, q)
-		case c.Shortcut(0, ui.KeyF):
-			v.cycleFit()
-		case c.Shortcut(0, ui.KeyE):
-			v.showPanel, v.panelTab = true, 0
-		case c.Shortcut(0, ui.KeyT):
-			v.showPanel, v.panelTab = true, 0
-			v.ed.tagInput.Focus()
-		case c.Shortcut(0, ui.KeyEscape):
-			a.leaveViewer()
-		case c.Shortcut(0, ui.KeyN):
-			a.s.ShowNotes = !a.s.ShowNotes
-			a.save()
-		case c.Shortcut(0, ui.KeyI):
-			v.showPanel = !v.showPanel
-		case c.Shortcut(0, ui.KeyEqual) || c.Shortcut(ui.Shift, ui.KeyEqual):
-			v.zoomBy(1.25)
-		case c.Shortcut(0, ui.KeyMinus):
-			v.zoomBy(0.8)
-		case c.Shortcut(0, ui.Key0):
-			v.fit, v.zoom = fitNone, 0
-		case c.Shortcut(0, ui.KeyL) && v.post() != nil:
-			a.toggleFavorites([]*oxibooru.Post{v.post()})
-		case c.Shortcut(0, ui.KeySpace) && v.media != nil && v.media.player != nil:
-			togglePlay(v.media.player)
-		case c.Shortcut(0, ui.KeyDelete) && v.post() != nil:
-			a.deletePosts([]*oxibooru.Post{v.post()})
-		}
+func (a *App) viewerView() {
+	v := a.viewer
+	type shown struct {
+		id int64
+		q  string
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyS) {
-		v.ed.save(a)
-	}
-	root := ui.Row(c.Key("viewer")).Fill().AlignItems(ui.Stretch)
-	root.OnUnmount(func() {
-		// Going to the next post replaces this page, which unmounts after
-		// the next one built: leave that one be.
-		if v.id != id {
-			return
+	ui.Watch(func() shown {
+		id, _ := strconv.ParseInt(strings.TrimPrefix(a.router.Path(), "/post/"), 10, 64)
+		return shown{id, a.router.Query("q")}
+	}, func(sh, _ shown) {
+		if sh.id != 0 {
+			v.show(a, sh.id, sh.q)
+			v.findNeighbors(a, sh.id)
 		}
-		v.ed.leave(a)
-		v.media.close()
-		v.media, v.id = nil, 0
 	})
-	root.Children(func() {
-		stageBG := ui.RGB(18, 18, 20)
-		ui.Column(c).Grow(1).MinWidth(0).Background(stageBG).Children(func() {
-			ui.Themed(c, ui.DarkTheme().WithAccent(t.Accent)).Grow(1).Background(stageBG).Children(func() {
-				a.viewerBar(c, prev, next)
-				stage := ui.Box(c.Key("stage")).Grow(1).MinHeight(0)
-				v.stageW, v.stageH = stage.LayoutBounds().W, stage.LayoutBounds().H
-				stage.Children(func() {
-					a.stage(c)
-					a.navArrow(c, prev, q, true)
-					a.navArrow(c, next, q, false)
+	ui.OnCleanup(func() {
+		v.leave(a)
+		v.id.Set(0)
+	})
+	neighbors := ui.NewMemo(func() [2]int64 {
+		prev, next := v.neighbors(a)
+		return [2]int64{prev, next}
+	})
+	ui.Watch(neighbors.Get, func(n, _ [2]int64) {
+		if n[1] == 0 {
+			v.findNeighbors(a, v.id.Peek())
+		}
+	})
+	a.viewerShortcuts(neighbors)
+	stageBG := s.RGB(18, 18, 20)
+	ui.Row().Focusable().AutoFocus().Label("Post").Style(fill, s.Align(s.Stretch)).Children(func() {
+		ui.Themed(func() *ui.Theme { return ui.DarkTheme().WithAccent(a.ctx.Theme().Accent) }).
+			Style(grow, s.MinWidth(0), s.Background(stageBG)).Children(func() {
+			ui.Column().Style(fill).Children(func() {
+				a.viewerBar()
+				v.stage = ui.Box().Style(grow, s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+					a.stage()
+					a.navArrow(func() int64 { return neighbors.Get()[0] }, true)
+					a.navArrow(func() int64 { return neighbors.Get()[1] }, false)
 				})
-				if v.media != nil && v.media.player != nil && v.post() != nil && v.post().Type == oxibooru.TypeVideo {
-					videoControls(c, v.media.player)
-				}
+				ui.DynamicOn(func() *ui.VideoPlayer {
+					m := v.media.Get()
+					if m == nil || m.state.Get() != "player" {
+						return nil
+					}
+					if p := v.ed.post.Get(); p == nil || p.Type != oxibooru.TypeVideo {
+						return nil
+					}
+					return m.player
+				}, func(player *ui.VideoPlayer) {
+					if player != nil {
+						videoControls(player)
+					}
+				})
 			})
 		})
-		if v.showPanel {
-			ui.Box(c).Width(1).Background(t.Border)
-			ui.Column(c).Width(360).Shrink(0).Children(func() { a.viewerPanel(c) })
-		}
+		ui.Show(v.showPanel, func() {
+			ui.Column().Style(s.Width(360), noShrink, s.BorderWidth(s.Pad(0, 0, 0, 1)), s.BorderColor(s.Palette.Border)).Children(func() {
+				a.viewerPanel()
+			})
+		})
 	})
 }
 
-func (v *viewer) zoomBy(f float32) {
-	if v.zoom == 0 {
-		v.zoom = 1
+// viewerShortcuts are the keys of the viewer.
+func (a *App) viewerShortcuts(neighbors *ui.Memo[[2]int64]) {
+	v := a.viewer
+	key := func(mods ui.Modifiers, k ui.Key, fn func()) {
+		ui.Shortcut(mods, k, func() {
+			if a.keys() {
+				fn()
+			}
+		})
 	}
-	v.fit, v.zoom = fitNone, min(8, max(0.1, v.zoom*f))
+	prev := func() {
+		if id := neighbors.Peek()[0]; id != 0 {
+			a.goPost(id, v.query)
+		}
+	}
+	next := func() {
+		if id := neighbors.Peek()[1]; id != 0 {
+			a.goPost(id, v.query)
+		}
+	}
+	key(0, ui.KeyLeft, prev)
+	key(0, ui.KeyA, prev)
+	key(0, ui.KeyRight, next)
+	key(0, ui.KeyD, next)
+	key(0, ui.KeyF, v.cycleFit)
+	key(0, ui.KeyE, func() {
+		v.showPanel.Set(true)
+		v.panelTab.Set(0)
+	})
+	key(0, ui.KeyT, func() {
+		v.showPanel.Set(true)
+		v.panelTab.Set(0)
+		a.ctx.Post(func() {
+			if in := v.ed.tagInput; in != nil {
+				in.Focus()
+			}
+		})
+	})
+	key(0, ui.KeyEscape, a.leaveViewer)
+	key(0, ui.KeyN, func() { a.setting(func(st *settings.Settings) { st.ShowNotes = !st.ShowNotes }) })
+	key(0, ui.KeyI, func() { v.showPanel.Set(!v.showPanel.Peek()) })
+	key(0, ui.KeyEqual, func() { v.zoomBy(1.25) })
+	key(ui.Shift, ui.KeyEqual, func() { v.zoomBy(1.25) })
+	key(0, ui.KeyMinus, func() { v.zoomBy(0.8) })
+	key(0, ui.Key0, func() {
+		v.fit.Set(fitNone)
+		v.zoom.Set(0)
+	})
+	key(0, ui.KeyL, func() {
+		if p := v.post(); p != nil {
+			a.toggleFavorites([]*oxibooru.Post{p})
+		}
+	})
+	key(0, ui.KeySpace, func() {
+		if m := v.media.Peek(); m != nil && m.player != nil {
+			togglePlay(m.player)
+		}
+	})
+	key(0, ui.KeyDelete, func() {
+		if p := v.post(); p != nil {
+			a.deletePosts([]*oxibooru.Post{p})
+		}
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyS, func() { v.ed.save(a) })
+}
+
+func (v *viewer) zoomBy(f float32) {
+	z := v.zoom.Peek()
+	if z == 0 {
+		z = 1
+	}
+	v.fit.Set(fitNone)
+	v.zoom.Set(min(8, max(0.1, z*f)))
 }
 
 // Fit modes beyond fitting the window (zoom 0): the zoom follows the stage.
@@ -385,15 +518,18 @@ const (
 // cycleFit goes through fitting the window, its width, its height and the
 // actual size, as the web client's F does.
 func (v *viewer) cycleFit() {
-	switch {
-	case v.zoom == 0:
-		v.fit, v.zoom = fitWidth, 1
-	case v.fit == fitWidth:
-		v.fit = fitHeight
-	case v.fit == fitHeight:
-		v.fit, v.zoom = fitNone, 1
+	switch fit := v.fit.Peek(); {
+	case v.zoom.Peek() == 0:
+		v.fit.Set(fitWidth)
+		v.zoom.Set(1)
+	case fit == fitWidth:
+		v.fit.Set(fitHeight)
+	case fit == fitHeight:
+		v.fit.Set(fitNone)
+		v.zoom.Set(1)
 	default:
-		v.fit, v.zoom = fitNone, 0
+		v.fit.Set(fitNone)
+		v.zoom.Set(0)
 	}
 }
 
@@ -405,287 +541,368 @@ func togglePlay(p *ui.VideoPlayer) {
 	}
 }
 
-func (a *App) viewerBar(c *ui.Context, prev, next int64) {
-	t := c.Theme()
-	v := &a.viewer
-	p := v.post()
-	bar := c.TitleBar()
-	ui.Row(c).Height(max(44, bar.Height)).Padding(0, bar.Right+10, 0, bar.Left+10).Gap(6).AlignItems(ui.Center).DragWindow().Children(func() {
-		if iconButton(c, iconChevronL, "Back to the library").Tooltip("Back (Esc)").Clicked() {
-			a.leaveViewer()
-		}
-		title := "Post " + strconv.FormatInt(v.id, 10)
-		ui.Text(c, title).Bold().SingleLine()
-		if f := a.feedOf(v.query); f != nil {
-			if i := f.index(v.id); i >= 0 {
-				ui.Text(c, fmt.Sprintf("%s of %s", formatCount(i+1), formatCount(f.total))).FontSize(12).TextColor(t.TextMuted).FontFeatures("tnum")
+func (a *App) viewerBar() {
+	v := a.viewer
+	sess := a.session()
+	bar := ui.Current().TitleBar()
+	post := func() *oxibooru.Post { return v.ed.post.Get() }
+	hasImage := func() bool {
+		m := v.media.Get()
+		return m != nil && m.state.Get() == "image"
+	}
+	ui.Row().DragWindow().Style(s.Gap(6), s.Align(s.Center), noShrink, s.Dynamic(func() s.Attr {
+		b := bar.Get()
+		return s.Of(s.Height(max(44, b.Height)), s.Padding(0, b.Right+10, 0, b.Left+10))
+	})).Children(func() {
+		iconButton(iconChevronL, "Back to the library").Tooltip("Back (Esc)").OnClick(a.leaveViewer)
+		ui.Text(func() string { return "Post " + strconv.FormatInt(v.id.Get(), 10) }).Style(bold, oneLine)
+		ui.Text(func() string {
+			if f := a.feedOf(v.query); f != nil {
+				id := v.id.Get()
+				if i := slices.IndexFunc(f.posts.Get(), func(p oxibooru.Post) bool { return p.ID == id }); i >= 0 {
+					return fmt.Sprintf("%s of %s", formatCount(i+1), formatCount(f.total.Get()))
+				}
 			}
-		}
-		if p != nil {
-			ui.Text(c, fmt.Sprintf("%d × %d", p.CanvasWidth, p.CanvasHeight)).FontSize(12).TextColor(t.TextMuted)
-		}
-		ui.Spacer(c)
-		if v.media != nil && v.media.image != nil {
-			if iconButton(c, iconZoomOut, "Zoom out").Tooltip("Zoom out (−)").Clicked() {
-				v.zoomBy(0.8)
+			return ""
+		}).Style(small, muted, tnum)
+		ui.Text(func() string {
+			if p := post(); p != nil {
+				return fmt.Sprintf("%d × %d", p.CanvasWidth, p.CanvasHeight)
 			}
-			zl := "Fit"
-			if v.zoom > 0 {
-				zl = fmt.Sprintf("%d%%", int(v.zoom*100+0.5))
+			return ""
+		}).Style(small, muted)
+		ui.Spacer()
+		ui.Show(hasImage, func() {
+			iconButton(iconZoomOut, "Zoom out").Tooltip("Zoom out (−)").OnClick(func() { v.zoomBy(0.8) })
+			zoomLabel := func() string {
+				if z := v.zoom.Get(); z > 0 {
+					return fmt.Sprintf("%d%%", int(z*100+0.5))
+				}
+				return "Fit"
 			}
-			iw, _ := ui.ImageSize(v.media.image)
-			menuButton(c.Key("fit"), nil, zl, "Zoom", func(m *ui.Menu) {
-				if m.Item("Fit to Window").Shortcut(0, ui.Key0).Radio(v.zoom == 0).Chosen() {
-					v.fit, v.zoom = fitNone, 0
+			menuButton(func() *ui.SVG { return nil }, zoomLabel, "Zoom", func(m *ui.Menu) {
+				zoom, fit := v.zoom.Peek(), v.fit.Peek()
+				set := func(f int, z float32) func() {
+					return func() {
+						v.fit.Set(f)
+						v.zoom.Set(z)
+					}
 				}
-				if m.Item("Fit Width").Radio(v.fit == fitWidth).Chosen() && iw > 0 {
-					v.fit, v.zoom = fitWidth, 1
-				}
-				if m.Item("Fit Height").Radio(v.fit == fitHeight).Chosen() && iw > 0 {
-					v.fit, v.zoom = fitHeight, 1
-				}
-				if m.Item("Actual Size").Radio(v.zoom == 1 && v.fit == fitNone).Chosen() {
-					v.fit, v.zoom = fitNone, 1
-				}
+				m.Item("Fit to Window").Shortcut(0, ui.Key0).Radio(zoom == 0).OnClick(set(fitNone, 0))
+				m.Item("Fit Width").Radio(fit == fitWidth).OnClick(set(fitWidth, 1))
+				m.Item("Fit Height").Radio(fit == fitHeight).OnClick(set(fitHeight, 1))
+				m.Item("Actual Size").Radio(zoom == 1 && fit == fitNone).OnClick(set(fitNone, 1))
 				m.Separator()
-				if m.Item("Enlarge Small Pictures to Fit").Checked(a.s.UpscaleSmall).Chosen() {
-					a.s.UpscaleSmall = !a.s.UpscaleSmall
-					a.save()
+				cfg := a.cfg.Peek()
+				m.Item("Enlarge Small Pictures to Fit").Checked(cfg.UpscaleSmall).OnClick(func() {
+					a.setting(func(st *settings.Settings) { st.UpscaleSmall = !st.UpscaleSmall })
+				})
+				m.Item("Checkerboard Behind Transparency").Checked(cfg.TransparencyGrid).OnClick(func() {
+					a.setting(func(st *settings.Settings) { st.TransparencyGrid = !st.TransparencyGrid })
+				})
+			})
+			iconButton(iconZoomIn, "Zoom in").Tooltip("Zoom in (+)").OnClick(func() { v.zoomBy(1.25) })
+		})
+		if sess.can("post_edit_note") {
+			ui.Show(func() bool { return hasImage() && post() != nil }, func() {
+				on(iconButton(iconEdit, "Edit notes"), func() bool { return v.notes.editing(v.id.Get()) }).OnClick(func() {
+					if v.notes.open.Peek() {
+						v.notes.open.Set(false)
+					} else if p := v.post(); p != nil {
+						v.notes.begin(p)
+						v.zoom.Set(0)
+						v.showPanel.Set(true)
+					}
+				})
+			})
+		}
+		ui.Show(func() bool { p := post(); return p != nil && len(p.Notes) > 0 }, func() {
+			on(toolButton(iconNote, func() string {
+				if p := post(); p != nil {
+					return strconv.Itoa(len(p.Notes))
 				}
-				if m.Item("Checkerboard Behind Transparency").Checked(a.s.TransparencyGrid).Chosen() {
-					a.s.TransparencyGrid = !a.s.TransparencyGrid
-					a.save()
+				return ""
+			}, "Notes").Tooltip("Show notes (N)"), func() bool { return a.conf().ShowNotes }).OnClick(func() {
+				a.setting(func(st *settings.Settings) { st.ShowNotes = !st.ShowNotes })
+			})
+		})
+		ui.Show(func() bool { return post() != nil }, func() {
+			if sess.me() != nil {
+				iconButton(func() *ui.SVG {
+					if p := post(); p != nil && p.OwnFavorite {
+						return iconHeartFilled
+					}
+					return iconHeart
+				}, "Favorite").Tooltip("Favorite (L)").Style(s.When(func() bool {
+					p := post()
+					return p != nil && p.OwnFavorite
+				}, s.TextColor(s.Palette.Danger))).OnClick(func() {
+					if p := v.post(); p != nil {
+						a.toggleFavorites([]*oxibooru.Post{p})
+					}
+				})
+			}
+			iconButton(iconExternal, "Open in default app").OnClick(func() {
+				if p := v.post(); p != nil {
+					a.openExternally(p)
 				}
 			})
-			if iconButton(c, iconZoomIn, "Zoom in").Tooltip("Zoom in (+)").Clicked() {
-				v.zoomBy(1.25)
-			}
-		}
-		if p != nil && v.media != nil && v.media.image != nil && a.sess.can("post_edit_note") {
-			edit := on(iconButton(c, iconEdit, "Edit notes"), v.notes.open && v.notes.postID == p.ID, c)
-			if edit.Clicked() {
-				if v.notes.open {
-					v.notes.open = false
-				} else {
-					v.notes.begin(p)
-					v.zoom, v.showPanel = 0, true
+			iconButton(iconMore, "More").PopoverMenuButton(func(m *ui.Menu) {
+				if p := v.post(); p != nil {
+					a.postsMenu(m, a.feedOf(v.query), []*oxibooru.Post{p})
 				}
-			}
-		}
-		if p != nil && len(p.Notes) > 0 {
-			notes := on(toolButton(c, iconNote, strconv.Itoa(len(p.Notes))).Tooltip("Show notes (N)").Label("Notes"), a.s.ShowNotes, c)
-			if notes.Clicked() {
-				a.s.ShowNotes = !a.s.ShowNotes
-				a.save()
-			}
-		}
-		if p != nil {
-			ic := iconHeart
-			if p.OwnFavorite {
-				ic = iconHeartFilled
-			}
-			if a.sess.user != nil {
-				fav := iconButton(c, ic, "Favorite").Tooltip("Favorite (L)")
-				if p.OwnFavorite {
-					fav.TextColor(t.Danger)
-				}
-				if fav.Clicked() {
-					a.toggleFavorites([]*oxibooru.Post{p})
-				}
-			}
-			if iconButton(c, iconExternal, "Open in default app").Clicked() {
-				a.openExternally(p)
-			}
-			iconButton(c, iconMore, "More").PopoverMenuButton(func(m *ui.Menu) {
-				a.postsMenu(m, a.feedOf(v.query), []*oxibooru.Post{p})
-			}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
-		}
-		panel := on(iconButton(c, iconPanelRight, "Details").Tooltip("Details and comments (I)"), v.showPanel, c)
-		if panel.Clicked() {
-			v.showPanel = !v.showPanel
-		}
+			}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideBottom, Align: s.End}})
+		})
+		on(iconButton(iconPanelRight, "Details").Tooltip("Details and comments (I)"), v.showPanel).OnClick(func() {
+			v.showPanel.Set(!v.showPanel.Peek())
+		})
 	})
 }
 
 // navArrow is a large button at a side of the stage, going to the post
 // before or after.
-func (a *App) navArrow(c *ui.Context, id int64, q string, left bool) {
-	if id == 0 {
-		return
-	}
+func (a *App) navArrow(id func() int64, left bool) {
 	label, ic := "Next post", iconChevronR
-	b := ui.ButtonBase(c.Key(left)).Absolute().Top(0).Bottom(0).Width(64).Center()
+	side := s.Right(0)
 	if left {
-		label, ic = "Previous post", iconChevronL
-		b.Left(0)
-	} else {
-		b.Right(0)
+		label, ic, side = "Previous post", iconChevronL, s.Left(0)
 	}
-	b.Label(label).Tooltip(label)
-	hovered := b.Hovered()
-	b.Children(func() {
-		knob := ui.Box(c).Size(40, 40).Radius(20).Center().Background(ui.RGBA(0, 0, 0, 0.45))
-		if !hovered {
-			knob.Opacity(0)
-		}
-		knob.Children(func() { ui.Icon(c, ic).FontSize(22).TextColor(ui.RGB(255, 255, 255)) })
+	hovered := ui.NewSignal(false)
+	ui.Show(func() bool { return id() != 0 }, func() {
+		ui.ButtonBase().Label(label).Tooltip(label).Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), side, s.Width(64), centered).
+			OnHover(hovered.Set).OnClick(func() { a.goPost(ui.Untrack(id), a.viewer.query) }).Children(func() {
+			ui.Box().Style(s.Size(40), s.Radius(20), centered, s.Background(s.RGBA(0, 0, 0, 0.45)),
+				s.Opacity(func() float32 {
+					if hovered.Get() {
+						return 1
+					}
+					return 0
+				})).Children(func() {
+				ui.Icon(ic).Style(s.FontSize(22), s.TextColor(s.RGB(255, 255, 255)))
+			})
+		})
 	})
-	if b.Clicked() {
-		a.goPost(id, q)
-	}
 }
 
 // stage shows the post's content.
-func (a *App) stage(c *ui.Context) {
-	t := c.Theme()
-	v := &a.viewer
-	p := v.post()
-	if p == nil {
-		ui.Column(c).Fill().Center().Children(func() {
-			if v.ed.err != nil {
-				ui.Text(c, v.ed.err.Error()).TextColor(t.Danger)
-			} else {
-				ui.Spinner(c)
-			}
-		})
-		return
+func (a *App) stage() {
+	v := a.viewer
+	sess := a.session()
+	type key struct {
+		post  int64
+		m     *media
+		state string
 	}
-	m := v.media
-	thumb := a.sess.client.DataURL(p.ThumbnailURL)
-	switch {
-	case m == nil:
-	case m.web != nil:
-		ui.WebView(c.Key("web"), m.web).Fill()
-		return
-	case m.player != nil:
-		ui.Video(c.Key(p.ID), m.player).Fill().Fit(ui.Contain).Label("Post " + strconv.FormatInt(p.ID, 10))
-		if p.Type == oxibooru.TypeVideo {
-			box := ui.ButtonBase(c.Key("toggle")).Absolute().Top(0).Left(64).Right(64).Bottom(0).Label("Play or pause")
-			if box.Clicked() {
-				togglePlay(m.player)
-			}
-			if m.player.Buffering() || !m.player.Ready() {
-				ui.Spinner(c).Attach(ui.AnchorCenter, ui.AnchorCenter)
-			}
-			if err := m.player.Err(); err != nil {
-				a.contentNote(c, p, "This video doesn't play here: "+err.Error())
-			}
+	ui.DynamicOn(func() key {
+		p := v.ed.post.Get()
+		if p == nil {
+			return key{}
 		}
-		a.notesOverlay(c, p, m, true)
-		return
-	case m.image != nil:
-		a.imageStage(c, p, m)
-		return
-	}
-	// The thumbnail, while the content loads or where it doesn't show.
-	netimage.Image(c, thumb, netimage.Options{MaxSide: 1200, Fit: ui.Contain, NoFade: true}).Fill()
-	if m != nil && m.thumbOnly {
-		msg := "Shown as its thumbnail."
-		switch {
-		case p.Type == oxibooru.TypeFlash:
-			msg = "Flash plays in other apps."
-		case p.Type == oxibooru.TypeDocument:
-			msg = "Documents open in other apps."
-		case m.err != nil:
-			msg = m.err.Error()
+		m := v.media.Get()
+		k := key{post: p.ID, m: m}
+		if m != nil {
+			k.state = m.state.Get()
 		}
-		a.contentNote(c, p, msg)
-	} else if m != nil && m.progress > 0 && m.progress < 1 {
-		ui.Progress(c, m.progress).Width(200).Attach(ui.AnchorBottom, ui.AnchorBottom).Bottom(24)
-	}
+		return k
+	}, func(k key) {
+		if k.post == 0 {
+			ui.Column().Style(fill, centered).Children(func() {
+				ui.Show(func() bool { return v.ed.err.Get() != nil }, func() {
+					ui.Text(v.ed.err.Peek().Error()).Style(s.TextColor(s.Palette.Danger))
+				}, func() { ui.Spinner() })
+			})
+			return
+		}
+		p := v.post()
+		m := k.m
+		switch k.state {
+		case "web":
+			ui.WebView(m.web).Style(fill)
+			return
+		case "player":
+			frame := ui.Box().Style(fill)
+			frame.Children(func() {
+				ui.Video(m.player).Fit(ui.Contain).Label("Post " + strconv.FormatInt(p.ID, 10)).Style(fill)
+				if p.Type == oxibooru.TypeVideo {
+					ui.ButtonBase().Label("Play or pause").Style(s.Position(s.Absolute), s.Top(0), s.Left(64), s.Right(64), s.Bottom(0)).
+						OnClick(func() { togglePlay(m.player) })
+					ui.Show(func() bool { return m.player.Buffering() || !m.player.Ready() }, func() {
+						ui.Box().PassThrough(true).Style(overlay, centered).Children(func() { ui.Spinner() })
+					})
+					ui.Show(func() bool { return m.player.Err() != nil }, func() {
+						a.contentNote(p, "This video doesn't play here: "+ui.Untrack(m.player.Err).Error())
+					})
+				}
+				ui.DynamicOn(func() [2]int {
+					if pw, ph := m.player.Size(); pw > 0 {
+						return [2]int{pw, ph}
+					}
+					return [2]int{p.CanvasWidth, p.CanvasHeight}
+				}, func(size [2]int) {
+					a.notesOverlay(frame, float32(size[0]), float32(size[1]), true)
+				})
+			})
+			return
+		case "image":
+			a.imageStage(p, m)
+			return
+		}
+		// The thumbnail, while the content loads or where it doesn't show.
+		netimage.Image(sess.client.DataURL(p.ThumbnailURL), netimage.Options{MaxSide: 1200, Fit: ui.Contain, NoFade: true}).Style(fill)
+		if k.state == "thumb" {
+			msg := "Shown as its thumbnail."
+			switch {
+			case p.Type == oxibooru.TypeFlash:
+				msg = "Flash plays in other apps."
+			case p.Type == oxibooru.TypeDocument:
+				msg = "Documents open in other apps."
+			case m.err != nil:
+				msg = m.err.Error()
+			}
+			a.contentNote(p, msg)
+		} else if m != nil {
+			ui.Show(func() bool { f := m.progress.Get(); return f > 0 && f < 1 }, func() {
+				ui.Row().PassThrough(true).Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(24), s.Justify(s.Center)).Children(func() {
+					ui.ProgressBar(m.progress.Get).Style(s.Width(200))
+				})
+			})
+		}
+	})
 }
 
 // contentNote says why the content doesn't show, with a button opening it
 // elsewhere.
-func (a *App) contentNote(c *ui.Context, p *oxibooru.Post, msg string) {
-	ui.Row(c).Gap(10).Padding(8, 8, 8, 14).Radius(10).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.7)).
-		Attach(ui.AnchorBottom, ui.AnchorBottom).Bottom(24).Children(func() {
-		ui.Text(c, msg).FontSize(13).MaxWidth(420)
-		if ui.Button(c, "Open in Default App").Clicked() {
-			a.openExternally(p)
-		}
+func (a *App) contentNote(p *oxibooru.Post, msg string) {
+	ui.Row().Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(24), s.Justify(s.Center)).Children(func() {
+		ui.Row().Style(s.Gap(10), s.Padding(8, 8, 8, 14), s.Radius(10), s.Align(s.Center), s.Background(s.RGBA(0, 0, 0, 0.7))).Children(func() {
+			ui.Text(msg).Style(s.FontSize(13), s.MaxWidth(420))
+			ui.Button("Open in Default App").OnClick(func() { a.openExternally(p) })
+		})
 	})
 }
 
 // imageStage shows a picture to fit the stage, or zoomed in a view that
 // scrolls.
-func (a *App) imageStage(c *ui.Context, p *oxibooru.Post, m *media) {
-	v := &a.viewer
+func (a *App) imageStage(p *oxibooru.Post, m *media) {
+	v := a.viewer
 	w, h := ui.ImageSize(m.image)
-	editing := v.notes.open && v.notes.postID == p.ID
-	switch {
-	case v.fit == fitWidth && w > 0 && v.stageW > 0:
-		v.zoom = max(0.05, (v.stageW-14)/w)
-	case v.fit == fitHeight && h > 0 && v.stageH > 0:
-		v.zoom = max(0.05, (v.stageH-14)/h)
-	}
-	if v.zoom == 0 {
-		grow := a.s.UpscaleSmall
-		fit := ui.ScaleDown
-		if grow {
-			fit = ui.Contain
-		}
-		if a.s.TransparencyGrid {
-			checkerboard(c, w, h, grow)
-		}
-		img := ui.Image(c.Key(p.ID), m.image).Fill().Fit(fit).Label("Post " + strconv.FormatInt(p.ID, 10))
-		if img.DoubleClicked() {
-			v.fit, v.zoom = fitNone, 1
-		}
-		img.HandleInput(func(ev ui.InputEvent) bool {
-			if ev.Kind == ui.InputZoom || (ev.Kind == ui.InputScroll && ev.Mods&ui.Cmd != 0) {
-				v.fit, v.zoom = fitNone, 1
-				return true
+	stage := v.stage.Size()
+	// Fitting the width or the height, the zoom follows the stage.
+	ui.Watch(func() float32 {
+		sz := stage.Get()
+		switch v.fit.Get() {
+		case fitWidth:
+			if w > 0 && sz.Width > 0 {
+				return max(0.05, (sz.Width-14)/w)
 			}
-			return false
-		})
-		if editing {
-			a.notesEditingOverlay(c, w, h, grow)
-		} else {
-			a.notesOverlay(c, p, m, grow)
-		}
-		return
-	}
-	sc := ui.ScrollBoth(c.Key("zoomed")).Fill().TrackScroll(&v.scroll)
-	sc.HandleInput(func(ev ui.InputEvent) bool {
-		switch {
-		case ev.Kind == ui.InputZoom:
-			v.fit, v.zoom = fitNone, min(8, max(0.1, v.zoom*ev.Scale))
-			return true
-		case ev.Kind == ui.InputScroll && ev.Mods&ui.Cmd != 0:
-			if ev.DY < 0 {
-				v.zoomBy(1.1)
-			} else if ev.DY > 0 {
-				v.zoomBy(1 / 1.1)
+		case fitHeight:
+			if h > 0 && sz.Height > 0 {
+				return max(0.05, (sz.Height-14)/h)
 			}
-			return true
 		}
-		return false
+		return 0
+	}, func(z, _ float32) {
+		if z > 0 {
+			v.zoom.Set(z)
+		}
 	})
+	label := "Post " + strconv.FormatInt(p.ID, 10)
+	ui.DynamicOn(func() bool { return v.zoom.Get() == 0 }, func(fitted bool) {
+		if fitted {
+			grow := a.conf().UpscaleSmall
+			fit := ui.ScaleDown
+			if grow {
+				fit = ui.Contain
+			}
+			frame := ui.Box().Style(fill)
+			frame.OnScroll(func(ev ui.ScrollEvent) bool {
+				if ev.Mods&ui.Cmd != 0 {
+					v.fit.Set(fitNone)
+					v.zoom.Set(1)
+					return true
+				}
+				return false
+			}).OnPinch(func(ui.Pinch) {
+				v.fit.Set(fitNone)
+				v.zoom.Set(1)
+			}).Children(func() {
+				if a.conf().TransparencyGrid {
+					checkerboard(w, h, grow)
+				}
+				ui.Image(func() ui.ImageSource { return m.image }).Fit(fit).Label(label).Style(fill).OnPointer(func(ev ui.PointerEvent) {
+					if ev.Kind == ui.PointerPress && ev.Clicks == 2 {
+						v.fit.Set(fitNone)
+						v.zoom.Set(1)
+					}
+				})
+				ui.Show(func() bool { return v.notes.editing(p.ID) }, func() {
+					a.notesEditingOverlay(w, h, grow)
+				}, func() {
+					a.notesOverlay(frame, w, h, grow)
+				})
+			})
+			return
+		}
+		a.zoomedImage(p, m, w, h)
+	})
+}
+
+// zoomedImage shows a picture at the viewer's zoom, in a view that scrolls,
+// dragged around by the pointer.
+func (a *App) zoomedImage(p *oxibooru.Post, m *media, w, h float32) {
+	v := a.viewer
+	zoom := v.zoom.Get
+	sc := ui.Box().TrackScroll(v.scroll).Style(fill, s.Overflow(s.ScrollBoth))
+	sc.OnScroll(func(ev ui.ScrollEvent) bool {
+		if ev.Mods&ui.Cmd == 0 {
+			return false
+		}
+		if ev.DY < 0 {
+			v.zoomBy(1.1)
+		} else if ev.DY > 0 {
+			v.zoomBy(1 / 1.1)
+		}
+		return true
+	}).OnPinch(func(pn ui.Pinch) {
+		v.fit.Set(fitNone)
+		v.zoom.Set(min(8, max(0.1, v.zoom.Peek()*pn.Scale)))
+	})
+	if b, ok := m.image.(*ui.Bitmap); ok {
+		ui.Effect(func() {
+			if zoom() >= 2 {
+				b.Pixelated()
+			}
+		})
+	}
+	var last ui.Point
 	sc.Children(func() {
 		// The picture at its zoom, with its notes over it.
-		ui.Box(c.Key("frame")).Size(w*v.zoom, h*v.zoom).Margin(ui.Auto).Shrink(0).Children(func() {
-			if a.s.TransparencyGrid {
-				checkerboard(c, w, h, true)
+		frame := ui.Box().Style(noShrink, s.Margin(s.AutoMargin), s.Width(func() float32 { return w * zoom() }), s.Height(func() float32 { return h * zoom() }))
+		frame.Children(func() {
+			if a.conf().TransparencyGrid {
+				checkerboard(w, h, true)
 			}
-			img := ui.Image(c.Key(p.ID), m.image).Fill().Fit(ui.FillBox).Cursor(ui.CursorGrab)
-			if v.zoom >= 2 {
-				if b, ok := m.image.(*ui.Bitmap); ok {
-					b.Pixelated()
-				}
-			}
-			if img.DoubleClicked() {
-				v.fit, v.zoom = fitNone, 0
-			}
-			if dx, dy, held := img.Dragged(); held {
-				v.scroll.X -= dx
-				v.scroll.Y -= dy
-			}
-			if editing {
-				a.notesEditingOverlay(c, w, h, true)
-			} else {
-				a.notesOverlay(c, p, m, true)
-			}
+			ui.Image(func() ui.ImageSource { return m.image }).Fit(ui.FillBox).Label("Post "+strconv.FormatInt(p.ID, 10)).Style(fill, s.Cursor(s.CursorGrab)).
+				OnPointer(func(ev ui.PointerEvent) {
+					switch ev.Kind {
+					case ui.PointerPress:
+						if ev.Clicks == 2 {
+							v.fit.Set(fitNone)
+							v.zoom.Set(0)
+							return
+						}
+						last = ev.Window
+					case ui.PointerMove:
+						dx, dy := ev.Window.X-last.X, ev.Window.Y-last.Y
+						last = ev.Window
+						v.scroll.ScrollTo(v.scroll.X()-dx, v.scroll.Y()-dy)
+					}
+				})
+			ui.Show(func() bool { return v.notes.editing(p.ID) }, func() {
+				a.notesEditingOverlay(w, h, true)
+			}, func() {
+				a.notesOverlay(frame, w, h, true)
+			})
 		})
 	})
 }
@@ -701,15 +918,15 @@ func fitRect(r ui.Rect, w, h float32, grow bool) ui.Rect {
 
 // checkerboard draws squares behind a picture, so that its transparent
 // parts show.
-func checkerboard(c *ui.Context, w, h float32, grow bool) {
-	ui.Box(c.Key("checker")).Absolute().Top(0).Left(0).Right(0).Bottom(0).PassThrough().Draw(func(p *ui.Painter, r ui.Rect) {
+func checkerboard(w, h float32, grow bool) {
+	ui.Box().PassThrough(true).Style(overlay).Draw(func(p *ui.Painter, r ui.Rect) {
 		ar := fitRect(r, w, h, grow)
-		p.Fill(ar, ui.RGB(204, 204, 204), 0)
+		p.Fill(ar, s.RGB(204, 204, 204), 0)
 		const sq = 12
 		for y := float32(0); y < ar.H; y += sq {
 			for x := float32(0); x < ar.W; x += sq {
 				if int(x/sq+y/sq)%2 == 0 {
-					p.Fill(ui.Rect{X: ar.X + x, Y: ar.Y + y, W: min(sq, ar.W-x), H: min(sq, ar.H-y)}, ui.RGB(255, 255, 255), 0)
+					p.Fill(ui.Rect{X: ar.X + x, Y: ar.Y + y, W: min(sq, ar.W-x), H: min(sq, ar.H-y)}, s.RGB(255, 255, 255), 0)
 				}
 			}
 		}
@@ -722,62 +939,9 @@ func containRect(r ui.Rect, w, h float32) ui.Rect {
 	if w <= 0 || h <= 0 {
 		return r
 	}
-	s := min(r.W/w, r.H/h, 1)
-	dw, dh := w*s, h*s
+	k := min(r.W/w, r.H/h, 1)
+	dw, dh := w*k, h*k
 	return ui.Rect{X: r.X + (r.W-dw)/2, Y: r.Y + (r.H-dh)/2, W: dw, H: dh}
-}
-
-// notesOverlay draws the post's notes over its picture, the text of the
-// one under the pointer beside it.
-func (a *App) notesOverlay(c *ui.Context, p *oxibooru.Post, m *media, grow bool) {
-	if !a.s.ShowNotes || len(p.Notes) == 0 {
-		return
-	}
-	w, h := float32(p.CanvasWidth), float32(p.CanvasHeight)
-	if m.image != nil {
-		w, h = ui.ImageSize(m.image)
-	} else if m.player != nil {
-		if pw, ph := m.player.Size(); pw > 0 {
-			w, h = float32(pw), float32(ph)
-		}
-	}
-	notes := p.Notes
-	overlay := ui.Box(c.Key("notes")).Absolute().Top(0).Left(0).Right(0).Bottom(0)
-	px, py, over := overlay.PointerPosition()
-	box := overlay.LayoutBounds()
-	grow = grow || m.player != nil
-	area := fitRect(ui.Rect{W: box.W, H: box.H}, w, h, grow)
-	hovered := -1
-	if over {
-		for i, n := range notes {
-			if pointInNote(n, (px-area.X)/area.W, (py-area.Y)/area.H) {
-				hovered = i
-			}
-		}
-	}
-	overlay.PassThrough().Draw(func(pt *ui.Painter, r ui.Rect) {
-		ar := fitRect(r, w, h, grow)
-		for i, n := range notes {
-			path := notePath(n, ar)
-			if path == nil {
-				continue
-			}
-			fill := ui.RGBA(255, 236, 140, 0.18)
-			if i == hovered {
-				fill = ui.RGBA(255, 236, 140, 0.35)
-			}
-			pt.FillPath(path, fill)
-			pt.StrokePath(path, 1.5, ui.RGBA(255, 214, 10, 0.9))
-		}
-	})
-	if hovered >= 0 {
-		n := notes[hovered]
-		ui.Column(c.Key("note")).Absolute().Left(min(px+14, box.W-300)).Top(py+14).MaxWidth(300).Padding(8, 10).Radius(8).
-			Background(ui.RGBA(255, 250, 220, 0.97)).TextColor(ui.RGB(30, 30, 30)).PassThrough().Shadow(0, 4, 16, 0, ui.RGBA(0, 0, 0, 0.3)).
-			Children(func() {
-				a.richText(c, "note", n.Text)
-			})
-	}
 }
 
 // containRectAny fits a picture into r at any scale, as a video shows.
@@ -785,200 +949,283 @@ func containRectAny(r ui.Rect, w, h float32) ui.Rect {
 	if w <= 0 || h <= 0 {
 		return r
 	}
-	s := min(r.W/w, r.H/h)
-	dw, dh := w*s, h*s
+	k := min(r.W/w, r.H/h)
+	dw, dh := w*k, h*k
 	return ui.Rect{X: r.X + (r.W-dw)/2, Y: r.Y + (r.H-dh)/2, W: dw, H: dh}
 }
 
-func notePath(n oxibooru.Note, r ui.Rect) *ui.Path {
-	if len(n.Polygon) < 3 {
+// notesOverlay draws the post's notes over its picture in frame, the text
+// of the one under the pointer beside it.
+func (a *App) notesOverlay(frame ui.Element, w, h float32, grow bool) {
+	v := a.viewer
+	notes := func() []oxibooru.Note {
+		if p := v.ed.post.Get(); p != nil && a.conf().ShowNotes {
+			return p.Notes
+		}
 		return nil
 	}
-	path := &ui.Path{}
-	for i, pt := range n.Polygon {
-		x, y := r.X+float32(pt[0])*r.W, r.Y+float32(pt[1])*r.H
-		if i == 0 {
-			path.MoveTo(x, y)
-		} else {
-			path.LineTo(x, y)
-		}
+	pointer := ui.NewSignal(ui.Point{X: -1, Y: -1})
+	frame.OnPointerMove(func(x, y float32) { pointer.Set(ui.Point{X: x, Y: y}) }).
+		OnHover(func(in bool) {
+			if !in {
+				pointer.Set(ui.Point{X: -1, Y: -1})
+			}
+		})
+	size := frame.Size()
+	area := func() ui.Rect {
+		sz := size.Get()
+		return fitRect(ui.Rect{W: sz.Width, H: sz.Height}, w, h, grow)
 	}
-	return path.Close()
-}
-
-// pointInNote reports whether a point, in fractions of the picture, is in a
-// note's polygon.
-func pointInNote(n oxibooru.Note, x, y float32) bool {
-	in := false
-	pts := n.Polygon
-	for i, j := 0, len(pts)-1; i < len(pts); j, i = i, i+1 {
-		xi, yi := float32(pts[i][0]), float32(pts[i][1])
-		xj, yj := float32(pts[j][0]), float32(pts[j][1])
-		if (yi > y) != (yj > y) && x < (xj-xi)*(y-yi)/(yj-yi)+xi {
-			in = !in
+	hovered := ui.NewMemo(func() int {
+		pt, ar := pointer.Get(), area()
+		if pt.X < 0 || ar.W <= 0 || ar.H <= 0 {
+			return -1
 		}
-	}
-	return in
+		found := -1
+		for i, n := range notes() {
+			if pointInNote(n, (pt.X-ar.X)/ar.W, (pt.Y-ar.Y)/ar.H) {
+				found = i
+			}
+		}
+		return found
+	})
+	canvas := ui.Box().PassThrough(true).Style(overlay)
+	canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
+		ar := fitRect(r, w, h, grow)
+		hov := hovered.Peek()
+		for i, n := range ui.Untrack(notes) {
+			path := polygonPath(n.Polygon, ar)
+			if path == nil {
+				continue
+			}
+			fill := s.RGBA(255, 236, 140, 0.18)
+			if i == hov {
+				fill = s.RGBA(255, 236, 140, 0.35)
+			}
+			pt.FillPath(path, fill)
+			pt.StrokePath(path, 1.5, s.RGBA(255, 214, 10, 0.9))
+		}
+	})
+	ui.Effect(func() {
+		notes()
+		hovered.Get()
+		canvas.Repaint()
+	})
+	ui.DynamicOn(hovered.Get, func(i int) {
+		ns := ui.Untrack(notes)
+		if i < 0 || i >= len(ns) {
+			return
+		}
+		ui.Column().PassThrough(true).Style(
+			s.Position(s.Absolute),
+			s.Left(func() float32 { return max(0, min(pointer.Get().X+14, size.Get().Width-300)) }),
+			s.Top(func() float32 { return pointer.Get().Y + 14 }),
+			s.MaxWidth(300), s.Padding(8, 10), s.Radius(8),
+			s.Background(s.RGBA(255, 250, 220, 0.97)), s.TextColor(s.RGB(30, 30, 30)),
+			s.Shadow(s.BoxShadow{Y: 4, Blur: 16, Color: s.RGBA(0, 0, 0, 0.3)}),
+		).Children(func() {
+			a.richText("note", ns[i].Text)
+		})
+	})
 }
 
 // markdownEditor writes Markdown in a text area, or shows what it makes,
 // as the web client's Write and Preview tabs.
-func (a *App) markdownEditor(c *ui.Context, key string, text *string, tab *int, placeholder string, focus bool) {
-	ui.Column(c.Key(key)).Gap(6).Children(func() {
-		ui.Segmented(c.Key("tab"), tab, "Write", "Preview").Label("Write or preview")
-		if *tab == 1 {
-			ui.Column(c.Key("preview")).MinHeight(48).Padding(8).Radius(c.Theme().Radius).Border(1, c.Theme().Border).Children(func() {
-				if strings.TrimSpace(*text) == "" {
-					ui.Text(c, "Nothing to preview").TextColor(c.Theme().TextMuted)
-				} else {
-					a.richText(c, "preview:"+key, *text)
-				}
-			})
-			return
-		}
-		ta := ui.TextArea(c.Key("text"), text).Placeholder(placeholder).Label("Comment").Lines(2, 10)
-		if focus {
-			ta.AutoFocus()
-		}
+func (a *App) markdownEditor(key string, text *ui.Signal[string], tab *ui.Signal[int], placeholder string, focus bool) {
+	ui.Column().Style(s.Gap(6)).Children(func() {
+		ui.Segmented(tab, "Write", "Preview").Label("Write or preview")
+		ui.DynamicOn(tab.Get, func(t int) {
+			if t == 1 {
+				ui.Column().Style(s.MinHeight(48), s.Padding(8), s.Radius(radius), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+					txt := text.Peek()
+					if strings.TrimSpace(txt) == "" {
+						ui.Text("Nothing to preview").Style(muted)
+					} else {
+						a.richText("preview:"+key, txt)
+					}
+				})
+				return
+			}
+			ta := ui.TextArea(text).Placeholder(placeholder).Lines(2, 10)
+			ta.Label("Comment")
+			if focus {
+				ta.AutoFocus()
+			}
+		})
 	})
 }
 
 // videoControls plays, pauses, seeks and mutes a video.
-func videoControls(c *ui.Context, p *ui.VideoPlayer) {
-	ui.Row(c).Height(44).Padding(0, 12).Gap(8).AlignItems(ui.Center).Children(func() {
-		ic, label := iconPlay, "Play"
-		if p.Playing() {
-			ic, label = iconPause, "Pause"
-		}
-		if iconButton(c, ic, label).Tooltip(label + " (Space)").Clicked() {
-			togglePlay(p)
-		}
-		pos, dur := p.Position(), p.Duration()
-		ui.Text(c, formatDuration(pos)).FontSize(12).FontFeatures("tnum")
-		at := pos.Seconds()
-		if ui.Slider(c.Key("seek"), &at, 0, max(dur.Seconds(), 0.001)).Grow(1).Label("Position").Changed() {
-			p.Seek(time.Duration(at * float64(time.Second)))
-		}
-		ui.Text(c, formatDuration(dur)).FontSize(12).FontFeatures("tnum")
-		loop := p.Loop()
-		lb := iconButton(c, iconRepeat, "Loop")
-		if loop {
-			lb.Background(c.Theme().SurfacePressed)
-		}
-		if lb.Clicked() {
-			p.SetLoop(!loop)
-		}
-		mic, ml := iconVolume, "Mute"
-		if p.Muted() {
-			mic, ml = iconMute, "Unmute"
-		}
-		if iconButton(c, mic, ml).Clicked() {
+func videoControls(p *ui.VideoPlayer) {
+	ui.Row().Style(s.Height(44), s.Padding(0, 12), s.Gap(8), s.Align(s.Center), noShrink).Children(func() {
+		iconButton(func() *ui.SVG {
+			if p.Playing() {
+				return iconPause
+			}
+			return iconPlay
+		}, "Play or pause").Tooltip("Play or pause (Space)").OnClick(func() { togglePlay(p) })
+		ui.Text(func() string { return formatDuration(p.Position()) }).Style(small, tnum)
+		ui.DynamicOn(func() float64 { return max(p.Duration().Seconds(), 0.001) }, func(dur float64) {
+			at := ui.NewSignal(ui.Untrack(p.Position).Seconds())
+			ui.Watch(func() float64 { return p.Position().Seconds() }, func(pos, _ float64) { at.Set(pos) })
+			ui.Watch(at.Get, func(sec, _ float64) {
+				if math.Abs(sec-ui.Untrack(p.Position).Seconds()) > 0.25 {
+					p.Seek(time.Duration(sec * float64(time.Second)))
+				}
+			})
+			ui.Slider(at, 0, dur).Label("Position").Style(grow)
+		})
+		ui.Text(func() string { return formatDuration(p.Duration()) }).Style(small, tnum)
+		loop := ui.NewSignal(p.Loop())
+		on(iconButton(iconRepeat, "Loop"), loop).OnClick(func() {
+			p.SetLoop(!p.Loop())
+			loop.Set(p.Loop())
+		})
+		muted := ui.NewSignal(p.Muted())
+		vol := ui.NewSignal(p.Volume())
+		iconButton(func() *ui.SVG {
+			if muted.Get() {
+				return iconMute
+			}
+			return iconVolume
+		}, "Mute").OnClick(func() {
 			p.SetMuted(!p.Muted())
-		}
-		vol := p.Volume()
-		if ui.Slider(c.Key("vol"), &vol, 0, 1).Width(80).Label("Volume").Changed() {
-			p.SetVolume(vol)
-			p.SetMuted(false)
-		}
+			muted.Set(p.Muted())
+		})
+		ui.Watch(vol.Get, func(x, prev float64) {
+			if x != p.Volume() {
+				p.SetVolume(x)
+				p.SetMuted(false)
+				muted.Set(false)
+			}
+		})
+		ui.Slider(vol, 0, 1).Label("Volume").Style(s.Width(80))
 	})
 }
 
 func formatDuration(d time.Duration) string {
-	s := int(d.Seconds())
-	if s >= 3600 {
-		return fmt.Sprintf("%d:%02d:%02d", s/3600, s/60%60, s%60)
+	sec := int(d.Seconds())
+	if sec >= 3600 {
+		return fmt.Sprintf("%d:%02d:%02d", sec/3600, sec/60%60, sec%60)
 	}
-	return fmt.Sprintf("%d:%02d", s/60, s%60)
+	return fmt.Sprintf("%d:%02d", sec/60, sec%60)
 }
 
 // viewerPanel shows the post's details, editable, and its comments.
-func (a *App) viewerPanel(c *ui.Context) {
-	v := &a.viewer
-	p := v.post()
-	t := c.Theme()
-	if p == nil {
-		return
+func (a *App) viewerPanel() {
+	v := a.viewer
+	type mode struct {
+		post    int64
+		notes   bool
+		tab     int
+		comment int
 	}
-	if v.notes.open && v.notes.postID == p.ID {
-		ui.Row(c).Padding(12, 14, 4).Children(func() { ui.Text(c, "Notes").FontSize(16).Bold() })
-		a.notesPanel(c, p)
-		return
-	}
-	ui.Row(c).Padding(8, 12).Children(func() {
-		ui.Tabs(c, &v.panelTab, "Details", fmt.Sprintf("Comments (%d)", len(p.Comments))).FillWidth()
-	})
-	switch v.panelTab {
-	case 0:
-		ui.Scroll(c.Key("details")).Grow(1).Children(func() {
-			ui.Column(c).Padding(4, 14, 14).Gap(14).Children(func() {
-				if p.Description != "" && v.ed.draft.description == p.Description {
-					a.richText(c, "desc"+strconv.FormatInt(p.ID, 10), p.Description)
-				}
-				a.postEditor(c, &v.ed, a.feedOf(v.query), p, false)
+	ui.DynamicOn(func() mode {
+		p := v.ed.post.Get()
+		if p == nil {
+			return mode{}
+		}
+		return mode{p.ID, v.notes.editing(p.ID), v.panelTab.Get(), len(p.Comments)}
+	}, func(md mode) {
+		if md.post == 0 {
+			return
+		}
+		p := v.post()
+		if md.notes {
+			ui.Row().Style(s.Padding(12, 14, 4)).Children(func() { ui.Text("Notes").Style(s.FontSize(16), bold) })
+			a.notesPanel(p)
+			return
+		}
+		ui.Row().Style(s.Padding(8, 12)).Children(func() {
+			ui.Tabs(v.panelTab, "Details", fmt.Sprintf("Comments (%d)", md.comment)).FillEqually()
+		})
+		if md.tab == 1 {
+			a.commentsPanel()
+			return
+		}
+		ui.ScrollView().Style(grow, s.Width(s.Fill)).Children(func() {
+			ui.Column().Style(s.Padding(4, 14, 14), s.Gap(14)).Children(func() {
+				ui.Dynamic(func() {
+					cur := v.ed.post.Get()
+					if cur != nil && cur.Description != "" && v.ed.draft.description.Get() == cur.Description {
+						a.richText("desc"+strconv.FormatInt(cur.ID, 10), cur.Description)
+					}
+				})
+				_ = p
+				a.postEditor(v.ed, a.feedOf(v.query), false)
 			})
 		})
-		if v.ed.draft.fields(p) != nil {
-			ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Background(t.Surface).Children(func() {
-				ui.Text(c, "Edited").FontSize(12).TextColor(t.TextMuted).Grow(1)
-				if ui.Button(c, "Revert").Clicked() {
-					v.ed.draft = draftOf(p)
-				}
-				if ui.PrimaryButton(c, "Save").Disabled(v.ed.saving).Clicked() {
-					v.ed.save(a)
-				}
-			})
-		}
-	case 1:
-		a.commentsPanel(c, p)
+		a.draftBar(v.ed)
+	})
+}
+
+// setComments changes the comments of the post shown.
+func (v *viewer) setComments(id int64, fn func([]oxibooru.Comment) []oxibooru.Comment) {
+	cur := v.post()
+	if cur == nil || cur.ID != id {
+		return
 	}
+	p := *cur
+	p.Comments = fn(slices.Clone(p.Comments))
+	p.CommentCount = len(p.Comments)
+	v.ed.post.Set(&p)
 }
 
 // commentsPanel lists a post's comments, and writes new ones.
-func (a *App) commentsPanel(c *ui.Context, p *oxibooru.Post) {
-	v := &a.viewer
-	t := c.Theme()
-	s := a.sess
-	ui.Scroll(c.Key("comments")).Grow(1).Children(func() {
-		ui.Column(c).Padding(4, 14, 14).Gap(12).Children(func() {
-			if len(p.Comments) == 0 {
-				ui.Text(c, "No comments yet").TextColor(t.TextMuted)
-			}
-			for i := range p.Comments {
-				cm := &p.Comments[i]
-				a.commentView(c, cm, func(updated *oxibooru.Comment) {
-					if updated == nil {
-						p.Comments = slices.DeleteFunc(p.Comments, func(x oxibooru.Comment) bool { return x.ID == cm.ID })
-						p.CommentCount = len(p.Comments)
-					} else {
-						*cm = *updated
-					}
+func (a *App) commentsPanel() {
+	v := a.viewer
+	sess := a.session()
+	id := v.id.Peek()
+	comments := func() []oxibooru.Comment {
+		if p := v.ed.post.Get(); p != nil {
+			return p.Comments
+		}
+		return nil
+	}
+	ui.ScrollView().Style(grow, s.Width(s.Fill)).Children(func() {
+		ui.Column().Style(s.Padding(4, 14, 14), s.Gap(12)).Children(func() {
+			ui.Show(func() bool { return len(comments()) == 0 }, func() { ui.Text("No comments yet").Style(muted) })
+			ui.For(comments, func(cm oxibooru.Comment) int64 { return cm.ID }, func(cm oxibooru.Comment) {
+				a.commentView(cm, func(updated *oxibooru.Comment) {
+					v.setComments(id, func(cms []oxibooru.Comment) []oxibooru.Comment {
+						if updated == nil {
+							return slices.DeleteFunc(cms, func(x oxibooru.Comment) bool { return x.ID == cm.ID })
+						}
+						for i := range cms {
+							if cms[i].ID == cm.ID {
+								cms[i] = *updated
+							}
+						}
+						return cms
+					})
 				})
-			}
+			})
 		})
 	})
-	if s.user != nil && s.can("comment_create") {
-		ui.Column(c).Padding(10, 14).Gap(8).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
-			a.markdownEditor(c, "new", &v.comment, &v.commentTab, "Write a comment (Markdown)", false)
-			ui.Row(c).Justify(ui.End).Children(func() {
-				ok := strings.TrimSpace(v.comment) != "" && !v.commentBusy
-				if ui.PrimaryButton(c, "Comment").Disabled(!ok).KeyShortcuts(ui.Cmd, ui.KeyEnter).Clicked() || (ok && c.Shortcut(ui.Cmd, ui.KeyEnter)) {
-					text, id := v.comment, p.ID
-					v.commentBusy = true
-					async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.Comment, error) {
-						return cl.CreateComment(ctx, id, text)
-					}, func(cm *oxibooru.Comment, err error) {
-						v.commentBusy = false
-						if err != nil {
-							a.fail(err)
-							return
-						}
-						v.comment = ""
-						if cur := v.post(); cur != nil && cur.ID == id {
-							cur.Comments = append(cur.Comments, *cm)
-							cur.CommentCount = len(cur.Comments)
-						}
-					})
+	if sess.me() != nil && sess.can("comment_create") {
+		ui.Column().Style(s.Padding(10, 14), s.Gap(8), topBorder).Children(func() {
+			a.markdownEditor("new", v.comment, v.commentTab, "Write a comment (Markdown)", false)
+			ok := func() bool { return strings.TrimSpace(v.comment.Get()) != "" && !v.commentBusy.Get() }
+			send := func() {
+				if !ui.Untrack(ok) {
+					return
 				}
+				text := v.comment.Peek()
+				v.commentBusy.Set(true)
+				async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.Comment, error) {
+					return cl.CreateComment(ctx, id, text)
+				}, func(cm *oxibooru.Comment, err error) {
+					v.commentBusy.Set(false)
+					if err != nil {
+						a.fail(err)
+						return
+					}
+					v.comment.Set("")
+					v.setComments(id, func(cms []oxibooru.Comment) []oxibooru.Comment { return append(cms, *cm) })
+				})
+			}
+			ui.Row().Style(s.Justify(s.End)).Children(func() {
+				ui.PrimaryButton("Comment").Disabled(func() bool { return !ok() }).KeyShortcuts(ui.Cmd, ui.KeyEnter).OnClick(send)
 			})
 		})
 	}
@@ -986,46 +1233,27 @@ func (a *App) commentsPanel(c *ui.Context, p *oxibooru.Post) {
 
 // commentView shows a comment, with its score and, for its author, Edit and
 // Delete. done takes its new state, nil once deleted.
-func (a *App) commentView(c *ui.Context, cm *oxibooru.Comment, done func(*oxibooru.Comment)) {
-	t := c.Theme()
-	s := a.sess
-	v := &a.viewer
+func (a *App) commentView(cm oxibooru.Comment, done func(*oxibooru.Comment)) {
+	sess := a.session()
+	v := a.viewer
 	author := "Anonymous"
 	var avatarURL string
 	if cm.User != nil {
 		author, avatarURL = cm.User.Name, cm.User.AvatarURL
 	}
-	mine := cm.User != nil && s.isMe(cm.User.Name)
-	ui.Column(c.Key(cm.ID)).Gap(6).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			var pic ui.ImageSource
+	mine := cm.User != nil && sess.isMe(cm.User.Name)
+	ui.Column().Style(s.Gap(6)).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			var pic ui.Reader[ui.ImageSource]
 			if avatarURL != "" {
-				pic, _ = netimage.Load(c, s.client.DataURL(avatarURL), netimage.Options{MaxSide: 64})
+				pic = netimage.Load(sess.client.DataURL(avatarURL), netimage.Options{MaxSide: 64})
 			}
-			avatar(c, author, pic, 22)
-			ui.Text(c, author).Bold().FontSize(13)
-			ui.Text(c, formatTime(cm.CreationTime)).FontSize(12).TextColor(t.TextMuted)
-			ui.Spacer(c)
-			if s.user != nil && s.can("comment_score") {
-				up := ui.Button(c.Key("up"), "").Label("Like").Children(func() { ui.Icon(c, iconThumbUp).FontSize(12) })
-				if cm.OwnScore > 0 {
-					up.TextColor(t.Accent)
-				}
-				ui.Text(c, strconv.Itoa(cm.Score)).FontSize(12).FontFeatures("tnum")
-				down := ui.Button(c.Key("down"), "").Label("Dislike").Children(func() { ui.Icon(c, iconThumbDown).FontSize(12) })
-				if cm.OwnScore < 0 {
-					down.TextColor(t.Danger)
-				}
-				score := 0
-				switch {
-				case up.Clicked():
-					score = map[bool]int{true: 0, false: 1}[cm.OwnScore > 0]
-				case down.Clicked():
-					score = map[bool]int{true: 0, false: -1}[cm.OwnScore < 0]
-				default:
-					score = 99
-				}
-				if score != 99 {
+			avatar(func() string { return author }, pic, 22)
+			ui.Text(author).Style(bold, s.FontSize(13))
+			ui.Text(formatTime(cm.CreationTime)).Style(small, muted)
+			ui.Spacer()
+			if sess.me() != nil && sess.can("comment_score") {
+				rate := func(score int) {
 					id := cm.ID
 					async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.Comment, error) {
 						return cl.RateComment(ctx, id, score)
@@ -1037,33 +1265,48 @@ func (a *App) commentView(c *ui.Context, cm *oxibooru.Comment, done func(*oxiboo
 						done(n)
 					})
 				}
+				up := ui.Button("").Label("Like").OnClick(func() { rate(map[bool]int{true: 0, false: 1}[cm.OwnScore > 0]) })
+				up.Children(func() { ui.Icon(iconThumbUp).Style(s.FontSize(12)) })
+				if cm.OwnScore > 0 {
+					up.Style(s.TextColor(s.Palette.Accent))
+				}
+				ui.Text(strconv.Itoa(cm.Score)).Style(small, tnum)
+				down := ui.Button("").Label("Dislike").OnClick(func() { rate(map[bool]int{true: 0, false: -1}[cm.OwnScore < 0]) })
+				down.Children(func() { ui.Icon(iconThumbDown).Style(s.FontSize(12)) })
+				if cm.OwnScore < 0 {
+					down.Style(s.TextColor(s.Palette.Danger))
+				}
 			}
-			canEdit := mine && s.can("comment_edit_own") || s.can("comment_edit_any")
-			canDelete := mine && s.can("comment_delete_own") || s.can("comment_delete_any")
+			canEdit := mine && sess.can("comment_edit_own") || sess.can("comment_edit_any")
+			canDelete := mine && sess.can("comment_delete_own") || sess.can("comment_delete_any")
 			if canEdit || canDelete {
-				iconButton(c.Key("menu"), iconMore, "Comment actions").PopoverMenuButton(func(m *ui.Menu) {
-					if canEdit && m.Item("Edit").Chosen() {
-						v.editing, v.editText = cm.ID, cm.Text
-					}
-					if canDelete && m.Item("Delete…").Danger().Chosen() {
-						snapshot := *cm
-						a.confirm("Delete this comment?", "This can't be undone.", "Delete", func() {
-							a.do(func(ctx context.Context, cl *oxibooru.Client) error {
-								return cl.DeleteComment(ctx, &snapshot)
-							}, func() { done(nil) })
+				iconButton(iconMore, "Comment actions").PopoverMenuButton(func(m *ui.Menu) {
+					if canEdit {
+						m.Item("Edit").OnClick(func() {
+							v.editText.Set(cm.Text)
+							v.editTab.Set(0)
+							v.editing.Set(cm.ID)
 						})
 					}
-				}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
+					if canDelete {
+						m.Item("Delete…").Danger().OnClick(func() {
+							snapshot := cm
+							a.confirm("Delete this comment?", "This can't be undone.", "Delete", func() {
+								a.do(func(ctx context.Context, cl *oxibooru.Client) error {
+									return cl.DeleteComment(ctx, &snapshot)
+								}, func() { done(nil) })
+							})
+						})
+					}
+				}, ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideBottom, Align: s.End}})
 			}
 		})
-		if v.editing == cm.ID {
-			a.markdownEditor(c, "edit", &v.editText, &v.editTab, "Markdown", true)
-			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if ui.Button(c, "Cancel").Clicked() {
-					v.editing = 0
-				}
-				if ui.PrimaryButton(c, "Save").Clicked() {
-					snapshot, text := *cm, v.editText
+		ui.Show(func() bool { return v.editing.Get() == cm.ID }, func() {
+			a.markdownEditor("edit", v.editText, v.editTab, "Markdown", true)
+			ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
+				ui.Button("Cancel").OnClick(func() { v.editing.Set(0) })
+				ui.PrimaryButton("Save").OnClick(func() {
+					snapshot, text := cm, v.editText.Peek()
 					async(a, func(ctx context.Context, cl *oxibooru.Client) (*oxibooru.Comment, error) {
 						return cl.UpdateComment(ctx, &snapshot, text)
 					}, func(n *oxibooru.Comment, err error) {
@@ -1071,13 +1314,13 @@ func (a *App) commentView(c *ui.Context, cm *oxibooru.Comment, done func(*oxiboo
 							a.fail(err)
 							return
 						}
-						v.editing = 0
+						v.editing.Set(0)
 						done(n)
 					})
-				}
+				})
 			})
-		} else {
-			a.richText(c, "comment"+strconv.FormatInt(cm.ID, 10), cm.Text)
-		}
+		}, func() {
+			a.richText("comment"+strconv.FormatInt(cm.ID, 10), cm.Text)
+		})
 	})
 }

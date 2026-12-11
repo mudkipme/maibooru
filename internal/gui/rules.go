@@ -1,9 +1,11 @@
 package gui
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
 )
 
@@ -133,7 +135,6 @@ type rule struct {
 	values []string
 	// a and b are the text, the number or date, and the end of a range.
 	a, b string
-	tags completer
 }
 
 func newRule(rf *ruleField) *rule {
@@ -460,4 +461,29 @@ func escapeKeepingWildcards(s string) string {
 // escapeText escapes a text to find, with its spaces.
 func escapeText(s string) string {
 	return strings.ReplaceAll(oxibooru.Escape(s), " ", `\ `)
+}
+
+// ruleEditor edits a rule of the saved search editor.
+type ruleEditor struct {
+	field  *ruleField
+	op     *ui.Signal[string]
+	values *ui.Signal[[]string]
+	a, b   *ui.Signal[string]
+	tags   *completer
+}
+
+func editRule(r *rule) *ruleEditor {
+	return &ruleEditor{
+		field:  r.field,
+		op:     ui.NewSignal(r.op),
+		values: ui.NewSignalFunc(r.values, slices.Equal),
+		a:      ui.NewSignal(r.a),
+		b:      ui.NewSignal(r.b),
+		tags:   newCompleter(),
+	}
+}
+
+// rule returns the rule as edited.
+func (re *ruleEditor) rule() *rule {
+	return &rule{field: re.field, op: re.op.Get(), values: re.values.Get(), a: re.a.Get(), b: re.b.Get()}
 }

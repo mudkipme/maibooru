@@ -94,13 +94,13 @@ func (a *App) webMedia(m *media, p *oxibooru.Post) bool {
 		}
 		a.mediaPage = page
 	}
-	doc := mediaHTML(p, a.sess.client.DataURL(p.ContentURL))
+	doc := mediaHTML(p, a.session().client.DataURL(p.ContentURL))
 	if doc == "" {
 		return false
 	}
 	// The page is at the site, so that it reads the post's data as its
 	// own, which the site serves without CORS.
-	page.Load(doc, a.sess.client.SiteURL())
+	page.Load(doc, a.session().client.SiteURL())
 	m.web, m.blank = page, a.blankMedia
 	return true
 }

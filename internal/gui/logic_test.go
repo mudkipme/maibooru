@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/oxibooru"
 )
@@ -68,32 +69,34 @@ func TestNotesGeometry(t *testing.T) {
 }
 
 func TestNoteEditorDrawsAndMovesNotes(t *testing.T) {
-	ne := &noteEditor{open: true, sel: -1}
+	ne := newNoteEditor()
+	ne.open.Set(true)
 	area := ui.Rect{X: 0, Y: 0, W: 100, H: 100}
-	ev := func(kind ui.InputKind, x, y float32) { ne.handle(ui.InputEvent{Kind: kind, X: x, Y: y}, area) }
-	ev(ui.InputPointerDown, 10, 10)
-	ev(ui.InputPointerMove, 30, 40)
-	ev(ui.InputPointerUp, 30, 40)
-	if len(ne.notes) != 1 || ne.sel != 0 {
-		t.Fatalf("notes %v, chosen %d", ne.notes, ne.sel)
+	ev := func(kind ui.PointerEventKind, x, y float32) { ne.handle(ui.PointerEvent{Kind: kind, X: x, Y: y}, area) }
+	polygon := func() []oxibooru.Point { return ne.values()[0].Polygon }
+	ev(ui.PointerPress, 10, 10)
+	ev(ui.PointerMove, 30, 40)
+	ev(ui.PointerRelease, 30, 40)
+	if len(ne.values()) != 1 || ne.sel.Peek() != 0 {
+		t.Fatalf("notes %v, chosen %d", ne.values(), ne.sel.Peek())
 	}
-	minX, minY, maxX, maxY := bounds(ne.notes[0].Polygon)
+	minX, minY, maxX, maxY := bounds(polygon())
 	if minX != 0.1 || minY != 0.1 || maxX != 0.3 || maxY != 0.4 {
-		t.Errorf("drawn %v", ne.notes[0].Polygon)
+		t.Errorf("drawn %v", polygon())
 	}
 	// Dragging it moves it, but not out of the picture.
-	ev(ui.InputPointerDown, 20, 20)
-	ev(ui.InputPointerMove, 120, 20)
-	ev(ui.InputPointerUp, 120, 20)
-	minX, _, maxX, _ = bounds(ne.notes[0].Polygon)
-	if maxX != 1 || minX < 0.79 || minX > 0.81 || len(ne.notes) != 1 {
-		t.Errorf("moved to %v", ne.notes[0].Polygon)
+	ev(ui.PointerPress, 20, 20)
+	ev(ui.PointerMove, 120, 20)
+	ev(ui.PointerRelease, 120, 20)
+	minX, _, maxX, _ = bounds(polygon())
+	if maxX != 1 || minX < 0.79 || minX > 0.81 || len(ne.values()) != 1 {
+		t.Errorf("moved to %v", polygon())
 	}
 	// A click without a drag adds nothing.
-	ev(ui.InputPointerDown, 50, 90)
-	ev(ui.InputPointerUp, 50, 90)
-	if len(ne.notes) != 1 || ne.sel != -1 {
-		t.Errorf("a click made %d notes, chose %d", len(ne.notes), ne.sel)
+	ev(ui.PointerPress, 50, 90)
+	ev(ui.PointerRelease, 50, 90)
+	if len(ne.values()) != 1 || ne.sel.Peek() != -1 {
+		t.Errorf("a click made %d notes, chose %d", len(ne.values()), ne.sel.Peek())
 	}
 }
 
@@ -124,7 +127,7 @@ func TestFormatting(t *testing.T) {
 	if got := pluralize(1, "post", "posts"); got != "1 post" {
 		t.Errorf("pluralize = %q", got)
 	}
-	if got := hexColor(ui.Hex("#a855f7")); got != "#a855f7" {
+	if got := hexColor(s.Hex("#a855f7")); got != "#a855f7" {
 		t.Errorf("hexColor = %q", got)
 	}
 }

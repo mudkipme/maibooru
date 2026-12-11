@@ -54,10 +54,22 @@ func newHarness(t *testing.T, s *settings.Settings) *harness {
 		s = &settings.Settings{}
 	}
 	s.Defaults()
+	cached, err := os.MkdirTemp("", "maibooru-cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for range 50 {
+			if os.RemoveAll(cached) == nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
 	a := New(Options{
 		Settings: s,
 		Secrets:  &memSecrets{m: map[string][]byte{}},
-		Cache:    cache.New(t.TempDir()),
+		Cache:    cache.New(cached),
 		Post:     func(fn func()) { q <- fn },
 	})
 	h := &harness{t: t, app: a, queue: q}
