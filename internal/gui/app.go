@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/netproxy"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
@@ -63,8 +64,7 @@ type Options struct {
 	Desktop  Desktop
 	// Post runs a function on the main thread, as the window's Update.
 	Post func(func())
-	// HTTP sends the app's requests, http.DefaultClient's transport when
-	// nil.
+	// HTTP sends the app's requests, through the system's proxy when nil.
 	HTTP *http.Client
 	// Version is the app's version, as shown in the settings.
 	Version string
@@ -130,7 +130,7 @@ type App struct {
 // New returns the app, connecting to the server last used.
 func New(o Options) *App {
 	if o.HTTP == nil {
-		o.HTTP = &http.Client{}
+		o.HTTP = &http.Client{Transport: netproxy.Transport()}
 	}
 	if o.Post == nil {
 		o.Post = func(fn func()) { fn() }
