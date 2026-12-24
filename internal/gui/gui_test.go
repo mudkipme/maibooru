@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/cache"
 	"github.com/mudkipme/maibooru/internal/settings"
@@ -24,7 +25,7 @@ func (s *memSecrets) Get(key string) ([]byte, error) {
 	return s.m[key], nil
 }
 
-func (s *memSecrets) Set(key string, v []byte) error {
+func (s *memSecrets) Set(key string, v []byte, _ ...mygo.SecretOptions) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m[key] = v

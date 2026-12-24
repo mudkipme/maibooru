@@ -19,8 +19,23 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        # The views run without a window, against a fake server.
         run: go test ./...
+      - name: Launch the desktop app headlessly
+        if: runner.os == 'Linux'
+        run: |
+          go build -tags e2e -o "$RUNNER_TEMP/maibooru" .
+          go build -o "$RUNNER_TEMP/automate" github.com/egoist/mygo/plugins/automation/cmd/mygo-automation
+          cd "$RUNNER_TEMP"
+          export MAIBOORU_E2E_HEADLESS="$RUNNER_TEMP/profile" MYGO_AUTOMATION="$RUNNER_TEMP/app.sock"
+          ./maibooru &
+          pid=$!
+          trap 'kill "$pid"' EXIT
+          timeout 15s bash -c 'until test -S "$MYGO_AUTOMATION"; do sleep 0.1; done'
+          ./automate open
+          ./automate wait
+          ./automate type https://example.invalid --settle
+          ./automate snapshot --json | jq -e 'any(.nodes[]; .label == "Server address" and .value == "https://example.invalid")'
+          ./automate close
       - name: Test for races
         if: runner.os == 'Linux'
         run: go test -race ./...
@@ -35,5 +50,5 @@ jobs:
       - name: Every platform builds
         run: |
           for p in darwin/arm64 darwin/amd64 windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
-            GOOS=${p%/*} GOARCH=${p#*/} go build -o /dev/null . || exit 1
+            GOOS=${p%/*} GOARCH=${p#*/} go build -tags mygo_updates -o /dev/null . || exit 1
           done

@@ -65,11 +65,11 @@ func (h *homePage) reload(a *App) {
 	})
 }
 
-func (a *App) homeView() {
+func (a *App) homeView(r *ui.Route) {
 	h := a.home
 	sess := a.session()
-	ui.Watch(a.router.Path, func(p, _ string) {
-		if p == "/" && !h.loaded {
+	ui.Watch(r.Active, func(active, _ bool) {
+		if active && !h.loaded {
 			h.reload(a)
 		}
 	})

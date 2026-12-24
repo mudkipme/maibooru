@@ -88,6 +88,11 @@ func (a *App) postsMenu(m *ui.Menu, f *feed, posts []*oxibooru.Post) {
 		m.Item("Copy Link").Shortcut(ui.Cmd, ui.KeyC).OnClick(func() {
 			a.copyText(a.postLink(posts[0].ID))
 		})
+		if share := a.opts.ShareLink; share != nil {
+			m.Item("Share Link…").OnClick(func() {
+				a.fail(share(a.postLink(posts[0].ID)))
+			})
+		}
 		m.Item("Copy Content Address").OnClick(func() {
 			a.copyText(s.client.DataURL(posts[0].ContentURL))
 		})
@@ -190,14 +195,7 @@ func postIDs(posts []*oxibooru.Post) []int64 {
 }
 
 func (a *App) openURL(u string) {
-	if a.opts.Desktop == nil {
-		return
-	}
-	go func() {
-		if err := a.opts.Desktop.OpenURL(u); err != nil {
-			a.post(func() { a.fail(err) })
-		}
-	}()
+	a.ctx.OpenURLThen(u, a.fail)
 }
 
 // dragOut lets el drag posts into other apps, as files.

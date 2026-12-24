@@ -1,9 +1,13 @@
 {
   "name": "Maibooru",
   "identifier": "me.mudkip.maibooru",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "out": "build",
+  "updates": {
+    "github": "mudkipme/maibooru",
+    "publicKey": "cY/q4Rx1iIFLRBABgpO6TQ5bids9qvtEPWuBmWrzfg0="
+  },
   "urlSchemes": [
     "maibooru"
   ],
@@ -84,6 +88,7 @@
     }
   ],
   "linux": {
+    "formats": ["deb", "rpm", "pkgbuild", "appimage"],
     "categories": [
       "Graphics",
       "Viewer"

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/netproxy"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -32,7 +33,7 @@ import (
 // Secrets keeps the users' tokens, as the system's credential store does.
 type Secrets interface {
 	Get(key string) ([]byte, error)
-	Set(key string, value []byte) error
+	Set(key string, value []byte, opts ...mygo.SecretOptions) error
 	Delete(key string) error
 }
 
@@ -48,8 +49,6 @@ type Desktop interface {
 	OpenPath(path string) error
 	// ShowInFolder shows a file in the file manager.
 	ShowInFolder(path string)
-	// OpenURL opens a link in the browser.
-	OpenURL(url string) error
 	// Notify tells the user something happened while they were in another
 	// app; a click on it runs onClick on the main thread.
 	Notify(title, body string, onClick func())
@@ -57,11 +56,12 @@ type Desktop interface {
 
 // Options are what the app is made of.
 type Options struct {
-	Store    *settings.Store
-	Settings *settings.Settings
-	Secrets  Secrets
-	Cache    *cache.Cache
-	Desktop  Desktop
+	Store     *settings.Store
+	Settings  *settings.Settings
+	Secrets   Secrets
+	Cache     *cache.Cache
+	Desktop   Desktop
+	ShareLink func(string) error
 	// Post runs a function on the main thread, as the window's Update.
 	Post func(func())
 	// HTTP sends the app's requests, through the system's proxy when nil.

@@ -335,10 +335,10 @@ func (a *App) prefetch(p *oxibooru.Post) {
 	go a.opts.Cache.Fetch(sess.ctx, sess.client, &post, nil)
 }
 
-func (a *App) inspectorView(f *feed) {
+func (a *App) inspectorView(r *ui.Route, f *feed) {
 	in := a.insp
 	ui.Shortcut(ui.Cmd, ui.KeyS, func() {
-		if a.router.Path() == "/posts" {
+		if r.Active() {
 			in.save(a)
 		}
 	})

@@ -278,7 +278,7 @@ func (a *App) page(r *ui.Route) {
 	switch {
 	case r.Match("/"):
 		r.Title("Overview")
-		a.homeView()
+		a.homeView(r)
 	case r.Match("/posts"):
 		r.Title("Posts")
 		a.libraryView(r)
@@ -378,7 +378,15 @@ func (a *App) searchField() {
 		tc.query.Set(term)
 	})
 	suggestions := ui.NewMemoFunc(func() []string {
-		prefix, term, ok := lastToken(a.searchText.Get())
+		text := a.searchText.Get()
+		if text == "" {
+			var recent []string
+			for _, name := range a.recentTags() {
+				recent = append(recent, tagQuery(name))
+			}
+			return recent
+		}
+		prefix, term, ok := lastToken(text)
 		if !ok {
 			return nil
 		}
@@ -390,7 +398,8 @@ func (a *App) searchField() {
 		}
 		return out
 	}, nil)
-	a.searchInput = ui.Autocomplete(a.searchText, suggestions).Placeholder("Search tags, or id:12 type:video sort:score…").OnSubmit(func() {
+	a.searchInput = ui.Autocomplete(a.searchText, suggestions, ui.AutocompleteOptions{OpenOnClick: true}).
+		Placeholder("Search tags, or id:12 type:video sort:score…").OnSubmit(func() {
 		q := strings.TrimSpace(a.searchText.Peek())
 		if a.router.Path() != "/posts" || q != a.router.Query("q") {
 			a.router.Push(postsURL(q))
@@ -462,17 +471,6 @@ func (a *App) sidebar(sess *session) {
 	})
 	chosen := ui.NewSignal(a.sidebarLocation())
 	ui.Watch(a.sidebarLocation, func(loc, _ string) { chosen.Set(loc) })
-	ui.Watch(chosen.Get, func(id, _ string) {
-		loc := a.sidebarLocation()
-		switch {
-		case id == loc:
-		case id == newSearchID:
-			chosen.Set(loc)
-			a.editSearch(-1, settings.SavedSearch{})
-		default:
-			a.router.Push(id)
-		}
-	})
 	me := ""
 	if u := sess.me(); u != nil {
 		me = u.Name
@@ -512,7 +510,7 @@ func (a *App) sidebar(sess *session) {
 			}
 			ui.SidebarItem("/help", iconInfo, "Help")
 		})
-	}).Label("Places").Style(grow)
+	}).Label("Places").Style(grow).OnChange(func() { a.router.Push(chosen.Peek()) })
 	a.accountButton(sess)
 }
 

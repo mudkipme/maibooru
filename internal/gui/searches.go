@@ -112,14 +112,16 @@ func (a *App) savedList() []settings.SavedSearch {
 	return a.cfg.Get().Saved[a.session().profile.ID]
 }
 
-const newSearchID = "#new-search"
-
 // savedSearches lists the saved searches in the sidebar, in their icons and
 // colors, with how many posts each finds.
 func (a *App) savedSearches(chosen *ui.Signal[string], focused func() bool) {
 	saved := ui.NewMemoFunc(a.savedList, slices.Equal)
 	active := ui.Current().WindowActive()
-	ui.SidebarSection("Saved Searches", a.savedOpen, func() {
+	ui.SidebarSectionWith("Saved Searches", a.savedOpen, ui.SidebarSectionOptions{
+		Action: &ui.SidebarAction{Icon: iconPlus, Label: "New Saved Search…", OnClick: func() {
+			a.editSearch(-1, settings.SavedSearch{})
+		}},
+	}, func() {
 		ui.For(saved, func(ss settings.SavedSearch) settings.SavedSearch { return ss }, func(ss settings.SavedSearch) {
 			id := postsURL(ss.Query)
 			ui.Watch(active.Get, func(on, _ bool) {
@@ -162,7 +164,6 @@ func (a *App) savedSearches(chosen *ui.Signal[string], focused func() bool) {
 				return &tinted
 			}).Style(s.Background(s.Transparent)).Children(item)
 		})
-		ui.SidebarItem(newSearchID, iconPlus, "New Saved Search…")
 	})
 }
 

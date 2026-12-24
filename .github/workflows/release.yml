@@ -15,7 +15,6 @@ on:
       - "mygo.json"
       - "internal/**/swift/**"
       - "resources/**"
-      - "scripts/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
@@ -25,13 +24,6 @@ permissions:
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
-
-env:
-  APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
-  APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
-  RUNTIME_URL: https://github.com/AppImage/type2-runtime/releases/download/20251108
-  RUNTIME_X86_64_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
-  RUNTIME_AARCH64_SHA256: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
 
 jobs:
   version:
@@ -89,11 +81,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Stamp the version
-        run: |
-          jq --arg v "$VERSION" '.version = $v' mygo.json > mygo.json.new
-          mv mygo.json.new mygo.json
-
       - name: Import the Developer ID certificate and the notary credentials
         if: matrix.name == 'macOS'
         env:
@@ -138,45 +125,46 @@ jobs:
         if: matrix.name == 'Windows'
         run: sudo apt-get update && sudo apt-get install -y nsis
 
-      - name: Build
-        run: go tool mygo build -platform "${{ matrix.platform }}" -o build
+      - name: Use the rolling nightly release for nightly updates
+        if: needs.version.outputs.prerelease == 'true'
+        run: |
+          printf '## %s\n\nBuilt from %s on main.\n' "$VERSION" "${GITHUB_SHA::7}" > CHANGELOG.md
+          jq 'del(.updates.github) | .updates.url = "https://github.com/mudkipme/maibooru/releases/download/nightly" | .updates.deltas = 0' \
+            mygo.json > mygo.json.new
+          mv mygo.json.new mygo.json
+
+      - name: Build and sign updates
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          : "${MYGO_UPDATER_PRIVATE_KEY:?Missing update signing key}"
+          go tool mygo build -version "$VERSION" -platform "${{ matrix.platform }}" -o build
+
+      - name: Collect signed updates
+        run: |
+          mkdir dist
+          for dir in build/*-*; do
+            target=${dir##*/}
+            mv "$dir/update-$target.json" "$dir"/*-"$target".tar.gz dist/
+          done
+          find build -name '*.delta' -exec mv {} dist/ \;
 
       - name: Collect the macOS disk images
         if: matrix.name == 'macOS'
-        run: |
-          mkdir dist
-          cp build/darwin-*/*.dmg dist/
+        run: cp build/darwin-*/*.dmg dist/
 
       - name: Collect the Windows installers and portable apps
         if: matrix.name == 'Windows'
         run: |
-          mkdir dist
           for arch in amd64 arm64; do
             dir=build/windows-$arch
             cp "$dir"/*-setup-*.exe dist/
-            (cd "$dir" && zip -r "$GITHUB_WORKSPACE/dist/Maibooru-$VERSION-windows-$arch.zip" . -x '*-setup-*.exe')
+            (cd "$dir" && zip -r "$GITHUB_WORKSPACE/dist/Maibooru-$VERSION-windows-$arch.zip" . -x '*-setup-*.exe' install.ps1 .mygo-files)
           done
 
-      - name: Make the AppImages
+      - name: Collect the Linux AppImages
         if: matrix.name == 'Linux'
-        run: |
-          tools=$RUNNER_TEMP/appimage
-          mkdir -p "$tools"
-          curl -fsSL -o "$tools/appimagetool" "$APPIMAGETOOL_URL"
-          curl -fsSL -o "$tools/runtime-x86_64" "$RUNTIME_URL/runtime-x86_64"
-          curl -fsSL -o "$tools/runtime-aarch64" "$RUNTIME_URL/runtime-aarch64"
-          sha256sum -c <<EOF
-          $APPIMAGETOOL_SHA256  $tools/appimagetool
-          $RUNTIME_X86_64_SHA256  $tools/runtime-x86_64
-          $RUNTIME_AARCH64_SHA256  $tools/runtime-aarch64
-          EOF
-          chmod +x "$tools/appimagetool"
-          mkdir dist
-          for pair in amd64:x86_64 arm64:aarch64; do
-            goarch=${pair%:*} arch=${pair#*:}
-            APPIMAGETOOL="$tools/appimagetool" APPIMAGE_RUNTIME="$tools/runtime-$arch" \
-              scripts/appimage.sh "build/linux-$goarch" "dist/Maibooru-$VERSION-$arch.AppImage"
-          done
+        run: cp build/linux-amd64/*.AppImage build/linux-arm64/*.AppImage dist/
 
       - uses: actions/upload-artifact@v7
         with:
@@ -199,7 +187,7 @@ jobs:
           merge-multiple: true
 
       - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS
+        run: cd dist && sha256sum -- * > SHA256SUMS
 
       - name: Publish the release
         if: needs.version.outputs.prerelease == 'false'
@@ -207,8 +195,9 @@ jobs:
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
+            jq -er '.notes | select(length > 0)' dist/update-linux-amd64.json > "$RUNNER_TEMP/notes.md"
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
-              --verify-tag --title "Maibooru $VERSION" --generate-notes
+              --verify-tag --title "Maibooru $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
       - name: Replace the nightly pre-release

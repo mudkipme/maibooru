@@ -162,6 +162,10 @@ func TestBooruMarkdown(t *testing.T) {
 	if got != want {
 		t.Errorf("mentions:\n got %q\nwant %q", got, want)
 	}
+	got = booruMarkdown("[jump](#details) (#cat)", nil)
+	if got != "[jump](#details) ([#cat](/posts?q=cat))" {
+		t.Errorf("anchor and tag: %q", got)
+	}
 	got = booruMarkdown("a [spoiler]one[/spoiler] b [SPOILER]two[/SPOILER]", func(i int) bool { return i == 1 })
 	if got != "a [▒▒ spoiler ▒▒](maibooru-spoiler:0) b two" {
 		t.Errorf("spoilers: %q", got)
@@ -169,6 +173,28 @@ func TestBooruMarkdown(t *testing.T) {
 	got = booruMarkdown("[sjis]@426 #x[/sjis] [icon]https://a.b[/icon]", nil)
 	if !strings.Contains(got, "```\n@426 #x\n```") || !strings.Contains(got, "<https://a.b>") {
 		t.Errorf("sjis and icon: %q", got)
+	}
+}
+
+func TestMarkdownLinks(t *testing.T) {
+	a := New(Options{})
+	tt := ui.NewTester(func() {
+		a.richText("note", "@426\n\n[spoiler]secret[/spoiler]\n\n[site](https://example.com)")
+	}, 480, 320)
+	defer tt.Close()
+	for _, link := range []string{"@426", "▒▒ spoiler ▒▒", "site"} {
+		r, ok := tt.Find(link)
+		if !ok {
+			t.Fatalf("missing link %q", link)
+		}
+		tt.ClickAt(ui.Point{X: r.X + 4, Y: r.Y + r.H/2})
+		tt.Frame()
+	}
+	if a.router.Path() != "/post/426" || !tt.HasText("secret") {
+		t.Errorf("post link or spoiler failed: %s, %v", a.router.Path(), tt.Texts())
+	}
+	if got := tt.OpenedURLs(); !slices.Equal(got, []string{"https://example.com"}) {
+		t.Errorf("opened %q", got)
 	}
 }
 

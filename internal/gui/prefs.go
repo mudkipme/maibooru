@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"slices"
 
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
@@ -183,9 +185,30 @@ func (a *App) settingsView() {
 
 			section("About", func() {
 				ui.Text("Maibooru " + cmp.Or(a.opts.Version, "dev"))
-				ui.Text("A desktop library for Oxibooru servers.").Style(muted)
+				if mygo.Updater.Enabled() {
+					updatePreferences()
+				}
 			})
 		})
 	})
 	a.pinSetupView()
+}
+
+func updatePreferences() {
+	c := ui.Current()
+	checks := ui.NewSignal(updater.AutomaticChecks())
+	downloads := ui.NewSignal(updater.AutomaticDownloads())
+	ui.OnCleanup(updater.OnChange(func() {
+		c.Post(func() {
+			checks.Set(updater.AutomaticChecks())
+			downloads.Set(updater.AutomaticDownloads())
+		})
+	}))
+	ui.Checkbox(checks, "Check for updates automatically").OnChange(func() {
+		updater.SetAutomaticChecks(checks.Peek())
+	})
+	ui.Checkbox(downloads, "Download and install updates automatically").
+		Disabled(func() bool { return !checks.Get() }).
+		OnChange(func() { updater.SetAutomaticDownloads(downloads.Peek()) })
+	ui.Button("Check for Updates…").OnClick(updater.CheckForUpdates)
 }

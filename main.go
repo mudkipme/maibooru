@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/mudkipme/maibooru/internal/cache"
 	"github.com/mudkipme/maibooru/internal/gui"
@@ -24,11 +25,14 @@ import (
 // for end-to-end tests.
 var mediaPageMade func(*mygo.WebView)
 
+var appName = "Maibooru"
+
 func main() {
-	mygo.App.SetName("Maibooru")
+	mygo.App.SetName(appName)
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
+	mygo.Use(updater.Plugin)
 
 	dataDir, err := mygo.App.Path(mygo.PathUserData)
 	if err != nil {
@@ -69,15 +73,22 @@ func main() {
 	if err != nil && !errors.Is(err, errors.ErrUnsupported) {
 		slog.Warn("Touch ID", "err", err)
 	}
+	var shareLink func(string) error
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		shareLink = func(link string) error {
+			return window().Share(mygo.ShareOptions{URL: link})
+		}
+	}
 	app := gui.New(gui.Options{
-		Store:    store,
-		Settings: prefs,
-		Secrets:  mygo.Secrets,
-		Cache:    content,
-		Desktop:  desktop{win: window},
-		Post:     post,
-		Version:  mygo.App.Version(), // mygo.json's, which mygo build links in
-		TouchID:  auth,
+		Store:     store,
+		Settings:  prefs,
+		Secrets:   mygo.Secrets,
+		Cache:     content,
+		Desktop:   desktop{win: window},
+		ShareLink: shareLink,
+		Post:      post,
+		Version:   mygo.App.Version(), // mygo.json's, which mygo build links in
+		TouchID:   auth,
 		MediaPage: func() (gui.MediaPage, error) {
 			w := window()
 			if w == nil || !mygo.WebViewAvailable() {
@@ -166,7 +177,18 @@ func menu(app *gui.App, post func(func())) *mygo.Menu {
 		return func(*mygo.MenuItem, *mygo.Window) { post(fn) }
 	}
 	return mygo.NewMenu([]*mygo.MenuItem{
-		{Role: mygo.RoleAppMenu},
+		{Role: mygo.RoleAppMenu, Submenu: []*mygo.MenuItem{
+			{Role: mygo.RoleAbout},
+			updater.MenuItem(),
+			mygo.Separator(),
+			{Role: mygo.RoleServices},
+			mygo.Separator(),
+			{Role: mygo.RoleHide},
+			{Role: mygo.RoleHideOthers},
+			{Role: mygo.RoleUnhide},
+			mygo.Separator(),
+			{Role: mygo.RoleQuit},
+		}},
 		{Label: "File", Submenu: []*mygo.MenuItem{
 			{Label: "Upload Files…", Accelerator: "CmdOrCtrl+U", Click: do(app.ChooseUploads)},
 			mygo.Separator(),
@@ -229,8 +251,6 @@ func (desktop) ShowInFolder(path string) { mygo.Shell.ShowItemInFolder(path) }
 type mediaPage struct{ *mygo.WebView }
 
 func (p mediaPage) Load(html, baseURL string) { p.Page().LoadHTML(html, baseURL) }
-
-func (desktop) OpenURL(url string) error { return mygo.Shell.OpenExternal(url) }
 
 func (d desktop) Notify(title, body string, onClick func()) {
 	if !mygo.NotificationsSupported() {

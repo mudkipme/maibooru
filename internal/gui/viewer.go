@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -1068,12 +1067,9 @@ func videoControls(p *ui.VideoPlayer) {
 		ui.DynamicOn(func() float64 { return max(p.Duration().Seconds(), 0.001) }, func(dur float64) {
 			at := ui.NewSignal(ui.Untrack(p.Position).Seconds())
 			ui.Watch(func() float64 { return p.Position().Seconds() }, func(pos, _ float64) { at.Set(pos) })
-			ui.Watch(at.Get, func(sec, _ float64) {
-				if math.Abs(sec-ui.Untrack(p.Position).Seconds()) > 0.25 {
-					p.Seek(time.Duration(sec * float64(time.Second)))
-				}
+			ui.Slider(at, 0, dur).Label("Position").Style(grow).OnChange(func() {
+				p.Seek(time.Duration(at.Peek() * float64(time.Second)))
 			})
-			ui.Slider(at, 0, dur).Label("Position").Style(grow)
 		})
 		ui.Text(func() string { return formatDuration(p.Duration()) }).Style(small, tnum)
 		loop := ui.NewSignal(p.Loop())
@@ -1092,14 +1088,10 @@ func videoControls(p *ui.VideoPlayer) {
 			p.SetMuted(!p.Muted())
 			muted.Set(p.Muted())
 		})
-		ui.Watch(vol.Get, func(x, prev float64) {
-			if x != p.Volume() {
-				p.SetVolume(x)
-				p.SetMuted(false)
-				muted.Set(false)
-			}
+		ui.Slider(vol, 0, 1).Label("Volume").Style(s.Width(80)).OnChange(func() {
+			p.SetVolume(vol.Peek()).SetMuted(false)
+			muted.Set(false)
 		})
-		ui.Slider(vol, 0, 1).Label("Volume").Style(s.Width(80))
 	})
 }
 

@@ -3,7 +3,6 @@ package gui
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,17 +16,16 @@ import (
 // palette goes to a pool, a saved search or a tag by a fuzzy search of
 // their names.
 type palette struct {
-	open   *ui.Signal[bool]
-	query  *ui.Signal[string]
-	cursor *ui.Signal[int]
-	asked  *ui.Signal[string]
-	pools  *ui.Signal[[]oxibooru.Pool]
-	tags   *ui.Signal[[]oxibooru.MicroTag]
+	open  *ui.Signal[bool]
+	query *ui.Signal[string]
+	asked *ui.Signal[string]
+	pools *ui.Signal[[]oxibooru.Pool]
+	tags  *ui.Signal[[]oxibooru.MicroTag]
 }
 
 func newPalette() *palette {
 	return &palette{
-		open: ui.NewSignal(false), query: ui.NewSignal(""), cursor: ui.NewSignal(0), asked: ui.NewSignal(""),
+		open: ui.NewSignal(false), query: ui.NewSignal(""), asked: ui.NewSignal(""),
 		pools: ui.NewSignalFunc[[]oxibooru.Pool](nil, nil), tags: ui.NewSignalFunc[[]oxibooru.MicroTag](nil, nil),
 	}
 }
@@ -53,7 +51,6 @@ type paletteGroup struct {
 func (a *App) openPalette() {
 	p := a.pal
 	p.query.Set("")
-	p.cursor.Set(0)
 	p.asked.Set("")
 	p.pools.Set(nil)
 	p.tags.Set(nil)
@@ -176,8 +173,12 @@ func (a *App) paletteGroups() []paletteGroup {
 		})
 		return items[:min(n, len(items))]
 	}
+	tagTitle := "Tags"
+	if q == "" {
+		tagTitle = "Recent Tags"
+	}
 	var groups []paletteGroup
-	for _, g := range []paletteGroup{{"Saved Searches", best(saved, 5)}, {"Pools", best(pools, 5)}, {"Tags", best(tags, 8)}} {
+	for _, g := range []paletteGroup{{"Saved Searches", best(saved, 5)}, {"Pools", best(pools, 5)}, {tagTitle, best(tags, 8)}} {
 		if len(g.items) > 0 {
 			groups = append(groups, g)
 		}
@@ -185,80 +186,33 @@ func (a *App) paletteGroups() []paletteGroup {
 	return groups
 }
 
-// paletteRow is a row of the palette: a group's title, or an item at index.
-type paletteRow struct {
-	title string
-	item  paletteItem
-	index int
-}
-
 func (a *App) paletteView() {
 	p := a.pal
 	ui.Dialog(p.open, func(ui.Element) {
-		groups := ui.NewMemoFunc(a.paletteGroups, nil)
-		items := ui.NewMemoFunc(func() []paletteItem {
-			var items []paletteItem
-			for _, g := range groups.Get() {
-				items = append(items, g.items...)
-			}
-			return items
-		}, nil)
-		rows := ui.NewMemoFunc(func() []paletteRow {
-			var rows []paletteRow
-			i := 0
-			for _, g := range groups.Get() {
-				title := g.title
-				if title == "Tags" && strings.TrimSpace(p.query.Get()) == "" {
-					title = "Recent Tags"
-				}
-				rows = append(rows, paletteRow{title: title})
-				for _, it := range g.items {
-					rows = append(rows, paletteRow{item: it, index: i})
-					i++
-				}
-			}
-			return rows
-		}, nil)
 		cancel := func() {}
 		ui.Watch(func() string { return paletteTerm(p.query.Get()) }, func(term, _ string) {
-			p.cursor.Set(0)
 			cancel()
 			cancel = ui.Current().After(typingPause, func() { a.paletteFind(term) })
 		})
 		ui.OnCleanup(func() { cancel() })
-		move := func(by int) {
-			p.cursor.Set(max(0, min(p.cursor.Peek()+by, len(items.Peek())-1)))
-		}
 		ui.Column().Style(s.Gap(8), s.Width(520)).Children(func() {
-			in := ui.TextInput(p.query).Search().Placeholder("Go to a pool, saved search or tag").OnSubmit(func() {
-				if its := items.Peek(); len(its) > 0 {
-					a.paletteGo(its[min(p.cursor.Peek(), len(its)-1)])
-				}
-			}).Label("Go to").AutoFocus()
-			in.OnShortcut(0, ui.KeyDown, func() { move(1) })
-			in.OnShortcut(0, ui.KeyUp, func() { move(-1) })
-			ui.Show(func() bool { return len(items.Get()) == 0 }, func() {
-				ui.Show(func() bool {
-					q := strings.TrimSpace(p.query.Get())
-					return q != "" && p.asked.Get() == paletteTerm(q)
-				}, func() {
-					ui.Text("Nothing has this name").Style(small, muted, s.Padding(8))
+			cb := ui.ComboboxBase(p.query)
+			cb.Input.Search().Placeholder("Go to a pool, saved search or tag").Label("Go to").AutoFocus().
+				Style(s.Padding(6, 10), s.Radius(radius), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Overflow(s.Clip))
+			cb.Inline(func(panel ui.Element) {
+				panel.Style(s.MaxHeight(440), s.Overflow(s.Scroll), s.Gap(2))
+				ui.For(a.paletteGroups, func(g paletteGroup) string { return g.title }, func(g paletteGroup) {
+					ui.Text(g.title).Style(noShrink, s.FontSize(11), s.FontWeight(600), muted, s.Padding(6, 10, 2))
+					for _, it := range g.items {
+						a.paletteItemRow(cb, it)
+					}
 				})
-			}, func() {
-				ui.ScrollView().Style(s.MaxHeight(440)).Children(func() {
-					ui.Column().Style(s.Gap(2)).Children(func() {
-						ui.For(rows, func(r paletteRow) string {
-							if r.title != "" {
-								return "#" + r.title
-							}
-							return fmt.Sprintf("%s|%s|%v|%d|%d", r.item.url, r.item.alias, r.item.hits, r.item.count, r.index)
-						}, func(r paletteRow) {
-							if r.title != "" {
-								ui.Text(r.title).Style(s.FontSize(11), s.FontWeight(600), muted, s.Padding(6, 10, 2))
-								return
-							}
-							a.paletteItemRow(r)
-						})
+				cb.Empty(func() {
+					ui.Show(func() bool {
+						q := paletteTerm(p.query.Get())
+						return q != "" && p.asked.Get() == q
+					}, func() {
+						ui.Text("Nothing has this name").Style(small, muted, s.Padding(8))
 					})
 				})
 			})
@@ -266,17 +220,11 @@ func (a *App) paletteView() {
 	})
 }
 
-func (a *App) paletteItemRow(r paletteRow) {
-	p := a.pal
-	it := r.item
-	current := func() bool { return p.cursor.Get() == r.index }
-	row := ui.ButtonBase().Label(it.name).Style(s.Direction(s.Horizontal), s.Padding(6, 10), s.Gap(10), s.Radius(radius), s.Align(s.Center),
-		s.Hover(s.Background(s.Palette.SurfaceHover)), s.When(current, s.Background(s.Palette.Accent.Alpha(0.16)))).
-		OnClick(func() { a.paletteGo(it) })
-	ui.Watch(current, func(on, _ bool) {
-		if on {
-			row.ScrollIntoView(ui.ScrollIntoViewOptions{})
-		}
+func (a *App) paletteItemRow(cb *ui.ComboboxParts, it paletteItem) {
+	row := cb.Item(it.name).Label(it.name).Style(noShrink, s.Direction(s.Horizontal), s.Padding(6, 10), s.Gap(10), s.Radius(radius), s.Align(s.Center),
+		s.Checked(s.Background(s.Palette.Accent.Alpha(0.16)))).OnClick(func() {
+		a.pal.open.Set(false)
+		a.router.Push(it.url)
 	})
 	row.Children(func() {
 		ui.Icon(it.icon).Style(s.TextColor(it.color))
@@ -291,11 +239,6 @@ func (a *App) paletteItemRow(r paletteRow) {
 			ui.Text(formatCount(it.count)).Style(small, tnum, muted, oneLine)
 		}
 	})
-}
-
-func (a *App) paletteGo(it paletteItem) {
-	a.pal.open.Set(false)
-	a.router.Push(it.url)
 }
 
 // highlight makes spans of a name, bold at the runes hit.

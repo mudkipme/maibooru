@@ -304,6 +304,22 @@ func TestLibraryLoadsPagesAsTheyShow(t *testing.T) {
 	}
 }
 
+func TestSearchOffersRecentTags(t *testing.T) {
+	h := signedIn(t, newFakeServer(t, 2))
+	a := h.app
+	a.setting(func(st *settings.Settings) { st.AddRecentTags(a.session().profile.ID, "re:zero") })
+	if err := h.tt.Click("Search"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tt.Click(`re\:zero`); err != nil {
+		t.Fatal(err)
+	}
+	h.tt.Key(0, ui.KeyEnter)
+	if got := a.router.Query("q"); got != `re\:zero` {
+		t.Errorf("search for recent tag went to %q", got)
+	}
+}
+
 func TestInspectorSavesOnlyWhatChanged(t *testing.T) {
 	fs := newFakeServer(t, 5)
 	h := signedIn(t, fs)
@@ -608,6 +624,27 @@ func TestClickingAThumbnailChoosesIt(t *testing.T) {
 	}
 }
 
+func TestSharePostLink(t *testing.T) {
+	fs := newFakeServer(t, 3)
+	h := signedIn(t, fs)
+	var shared string
+	h.app.opts.ShareLink = func(link string) error {
+		shared = link
+		return nil
+	}
+	h.app.router.Push("/posts")
+	h.until("the posts", func() bool { _, ok := h.tt.Find("Post 2"); return ok })
+	if err := h.tt.RightClick("Post 2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.choose("Share Link…"); err != nil {
+		t.Fatal(err)
+	}
+	if shared != fs.URL+"/post/2" {
+		t.Errorf("shared %q", shared)
+	}
+}
+
 func TestDraggingPostsOutGivesTheirFiles(t *testing.T) {
 	fs := newFakeServer(t, 3)
 	h := signedIn(t, fs)
@@ -820,12 +857,18 @@ func TestSavedSearchEditorMakesTheQuery(t *testing.T) {
 	}
 	h.tt.Click("Cancel")
 	h.settle(0)
+	a.savedOpen.Set(false)
+	h.settle(0)
+	loc := a.router.Location()
 	if err := h.tt.Click("New Saved Search…"); err != nil {
 		t.Fatal(err)
 	}
 	h.settle(0)
 	if !d.open.Peek() || d.index != -1 || d.name.Peek() != "" {
 		t.Error("New Saved Search didn't open an empty editor")
+	}
+	if a.savedOpen.Peek() || a.router.Location() != loc {
+		t.Error("New Saved Search changed the sidebar or navigated away")
 	}
 }
 

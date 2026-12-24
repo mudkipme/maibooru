@@ -231,17 +231,16 @@ func (a *App) postsAdded() {
 // libraryView shows the posts the route's query finds, in a grid beside
 // the inspector.
 func (a *App) libraryView(r *ui.Route) {
-	here := func() bool { return a.router.Path() == "/posts" }
 	ui.Shortcut(0, ui.KeyI, func() {
-		if here() && a.keys() {
+		if r.Active() && a.keys() {
 			a.setting(func(st *settings.Settings) { st.HideInspector = !st.HideInspector })
 		}
 	})
 	ui.Shortcut(0, ui.KeyP, func() {
-		if !here() || !a.keys() {
+		if !r.Active() || !a.keys() {
 			return
 		}
-		if f := a.feedOf(a.router.Query("q")); f != nil && len(f.posts.Peek()) > 0 {
+		if f := a.feedOf(r.Query("q")); f != nil && len(f.posts.Peek()) > 0 {
 			f.choose(f.posts.Peek()[0].ID)
 			f.scroll.ScrollTo(0, 0)
 			f.view.Focus()
@@ -264,7 +263,7 @@ func (a *App) libraryView(r *ui.Route) {
 				ui.Show(showInsp, func() {
 					ui.Split(inspW, func() { a.grid(f) }, func() {
 						ui.Column().Style(fill, s.BorderWidth(s.Pad(0, 0, 0, 1)), s.BorderColor(s.Palette.Border)).Children(func() {
-							a.inspectorView(f)
+							a.inspectorView(r, f)
 						})
 					}).Second().Limits(ui.SplitLimits{SecondMin: 260, SecondMax: 640}).Gap(0).Style(fill)
 				}, func() { a.grid(f) })

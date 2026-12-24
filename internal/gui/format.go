@@ -15,7 +15,7 @@ import (
 // what it holds until clicked, [sjis]…[/sjis] is art in a fixed font, and
 // [icon]…[/icon] a link.
 var (
-	reMention = regexp.MustCompile(`(^|[\s(\[<>])([@#+])([a-zA-Z0-9_-]+)`)
+	reMention = regexp.MustCompile(`(^|\]\(|[\s(\[<>])([@#+])([a-zA-Z0-9_-]+)`)
 	reSpoiler = regexp.MustCompile(`(?is)\[spoiler\](.+?)\[/spoiler\]`)
 	reSJIS    = regexp.MustCompile(`(?is)\[sjis\](.+?)\[/sjis\]`)
 	reIcon    = regexp.MustCompile(`(?is)\[icon\](.+?)\[/icon\]`)
@@ -49,6 +49,9 @@ func booruMarkdown(text string, shown func(i int) bool) string {
 		parts[k] = reMention.ReplaceAllStringFunc(parts[k], func(m string) string {
 			s := reMention.FindStringSubmatch(m)
 			lead, sigil, name := s[1], s[2], s[3]
+			if lead == "](" {
+				return m
+			}
 			var target string
 			switch sigil {
 			case "@":
@@ -72,15 +75,16 @@ func booruMarkdown(text string, shown func(i int) bool) string {
 func (a *App) richText(key, text string) *markdown.ViewElement {
 	shown := func(i int) bool { return a.spoilers.Has(key + "#" + strconv.Itoa(i)) }
 	return markdown.View(func() string { return booruMarkdown(text, shown) }, &markdown.Options{
-		OnLink: func(dest string) {
+		OnLink: func(dest string) bool {
 			switch {
 			case strings.HasPrefix(dest, spoilerScheme):
 				a.spoilers.Add(key + "#" + strings.TrimPrefix(dest, spoilerScheme))
 			case strings.HasPrefix(dest, "/"):
 				a.router.Push(dest)
 			default:
-				a.openURL(dest)
+				return false
 			}
+			return true
 		},
 	})
 }
