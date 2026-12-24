@@ -17,33 +17,48 @@ on:
       - "resources/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing tag to release (e.g. v0.2.1). Leave empty to build the selected ref."
+        type: string
+      intel_macos:
+        description: Use an Intel macOS runner to build both Mac architectures
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  group: release-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+  cancel-in-progress: ${{ inputs.release_tag == '' && github.ref == 'refs/heads/main' }}
 
 jobs:
   version:
     runs-on: ubuntu-latest
     outputs:
+      commit: ${{ steps.source.outputs.commit }}
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v7
+      - id: source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
       - id: version
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           base=$(jq -r .version mygo.json)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version=${GITHUB_REF_NAME#v}
-            if [ "$version" != "$base" ]; then
-              echo "::error::The tag $GITHUB_REF_NAME is not mygo.json's version, $base"
+          if [[ -n "$RELEASE_TAG" || "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag=${RELEASE_TAG:-$GITHUB_REF_NAME}
+            if [ "$tag" != "v$base" ]; then
+              echo "::error::Expected tag v$base for this version, got $tag"
               exit 1
             fi
-            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            version=$base
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           else
             version="$base-dev.$GITHUB_RUN_NUMBER"
@@ -53,9 +68,12 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   test:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -70,13 +88,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macOS, os: macos-latest, platform: "darwin/arm64,darwin/amd64" }
+          - name: macOS
+            os: ${{ inputs.intel_macos && 'macos-15-intel' || 'macos-latest' }}
+            platform: "darwin/arm64,darwin/amd64"
           - { name: Windows, os: ubuntu-latest, platform: "windows/amd64,windows/arm64" }
           - { name: Linux, os: ubuntu-latest, platform: "linux/amd64,linux/arm64" }
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
